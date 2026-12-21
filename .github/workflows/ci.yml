@@ -1,0 +1,32 @@
+name: Local gateway integration
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: tomato
+          POSTGRES_PASSWORD: synthetic-local-only
+          POSTGRES_DB: tomato
+        ports:
+          - 15432:5432
+        options: --health-cmd "pg_isready -U tomato" --health-interval 5s --health-timeout 3s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 16379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgresql+asyncpg://tomato:synthetic-local-only@127.0.0.1:15432/tomato
+      REDIS_URL: redis://127.0.0.1:16379/0
+      RUN_LOCAL_INFRA_TESTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.lock
+      - run: python -m alembic upgrade head
+      - run: python -m pytest -q

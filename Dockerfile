@@ -1,0 +1,11 @@
+# Local development and Linux verification image.
+FROM python:3.11-slim
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+COPY requirements.lock ./
+RUN pip install --no-cache-dir -r requirements.lock
+COPY pyproject.toml alembic.ini ./
+COPY apps/ ./apps/
+COPY migrations/ ./migrations/
+COPY tests/ ./tests/
+CMD ["python", "-m", "uvicorn", "apps.gateway.main:app", "--host", "127.0.0.1", "--port", "8000", "--no-access-log"]

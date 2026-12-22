@@ -1,8 +1,8 @@
 # Tomato AI gateway
 
-Local Milestone 1 implementation of an OpenAI-compatible chat gateway with Anthropic and Google Gemini. The gateway has persistent team and key registration, model catalog resolution, non-streaming and SSE completions, and function-tool round trips. The selected real test models are Claude Haiku 5.5 and Gemini 2.5 Flash-Lite.
+Local OpenAI-compatible chat gateway with Anthropic and Google Gemini. The gateway has persistent team and key registration, policy-driven routing, non-streaming and SSE completions, function-tool round trips, admission controls and per-attempt accounting. Milestone 2 has local synthetic integration evidence and an approved bounded real-provider routing and fallback smoke; architectural review and public acceptance remain pending.
 
-The current implementation and service boundaries are described in [ARCHITECTURE.md](ARCHITECTURE.md). General real-provider traffic is disabled until durable financial admission and required privacy controls are implemented.
+The current implementation and service boundaries are described in [ARCHITECTURE.md](ARCHITECTURE.md). General real-provider traffic remains disabled until required privacy controls are implemented.
 
 ## Feature status
 
@@ -11,8 +11,8 @@ The local Day 1 gateway is verified with two real providers. Every public/live a
 | Requirement | Feature | Status | Evidence or remaining work |
 |---|---|---|---|
 | M1 | OpenAI-compatible gateway | Local and real-provider verified | Authenticated text, SSE, tool calls/results, evaluator hooks and team primary selection; public acceptance pending. |
-| M2 | Routing and resilience | Partial foundation | Catalog/primary dispatch exists; cost, latency and quality ranking, fallback, retries, breakers and chaos pending. |
-| M3 | Budgets and rate limits | Partial foundation | Team limits and usage schema exist; evaluator issuance throttle exists; durable budget admission, team RPM and settlement pending. |
+| M2 | Routing and resilience | Locally verified; review pending | Policy ranking, bounded retry/fallback, Redis breakers and request-local chaos exercise the application boundary. An approved six-call loopback smoke verified both actual provider identifiers and both real chaos directions, including streaming. |
+| M3 | Budgets and rate limits | Local synthetic verification | PostgreSQL reservations and settlement, cached-token categories, recovery, per-key RPM and shared concurrency leases are exercised locally; missing or unpriceable usage requires operator reconciliation. |
 | M4 | Semantic cache | Planned | Embeddings, similarity threshold, TTL and safe cache eligibility pending. |
 | M5 | Guardrails | Partial foundation | Request validation and safe error responses exist; required PII detection, blocked topics and schema repair pending. |
 | M6 | Prompt registry and evaluation | Planned | Immutable versions, datasets, experiments and promotion pending. |
@@ -78,6 +78,12 @@ The local OpenAI SDK integration tests include non-streaming, streaming, authent
 - Linux container suite: 29 tests passed in 21.41s after a fresh PostgreSQL migration.
 - Real native provider smoke: six approved generation calls each on Anthropic and Gemini.
 - Real gateway smoke: twelve approved generation calls through the official OpenAI SDK and a temporary localhost gateway. Both providers passed text and tool round trips, non-streaming and streaming.
-- No public deployment verified. The normal gateway rejects real chat until mandatory privacy and financial controls are implemented. Temporary primary-model dispatch is in place; full routing and accounting follow the next milestone.
+- No public deployment verified. The normal gateway rejects real chat until mandatory privacy controls are implemented.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for implementation boundaries and trade-offs, and [AI_USAGE_LOG.md](AI_USAGE_LOG.md) for the AI-assisted development record.
+
+## Milestone 2 local verification
+
+The gateway dispatch path uses versioned prices and exchange rates, team routing policies, bounded retries and fallback, Redis admission and PostgreSQL reservations. The test suite exercises these together against deterministic upstream servers. Windows: 96 passed with an isolated real-price test catalog and a synthetic rehearsal of the smoke harness. Linux: fresh migration to 0010 and 90 passed, 6 optional real-price catalog cases skipped. Separately, on 22 December 2026 the owner-approved loopback smoke sent six bounded synthetic-prompt generation calls to real Anthropic and Gemini, verifying explicit routing and forced fallback in both directions, including streams, and six settled ledger entries. Provider-reported usage gives an estimated $0.0000143 at the configured list prices; actual invoices were not checked.
+
+Catalog setup requires explicit dated price and INR exchange-rate snapshots; `python -m scripts.configure_catalog --help` describes the local operator workflow. Known cache-read and cache-write categories settle at their pinned rates; missing or unpriceable usage is retained for reconciliation rather than assumed free. Existing price versions are immutable: install a new price version to add cache rates. `python -m scripts.reconcile_finance --help` describes the local audited recovery workflow. Neither script makes provider calls. Further runs of `scripts.milestone2_real_smoke` require fresh authorization and its opt-in environment flag.

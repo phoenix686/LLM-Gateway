@@ -1,22 +1,32 @@
 # Tomato AI architecture
 
-The implemented Day 1 gateway uses FastAPI, SQLAlchemy/Alembic, PostgreSQL, Redis and HTTPX.
+The local gateway uses FastAPI, PostgreSQL, Redis, Alembic and HTTPX. Provider adapters use the native Anthropic and Gemini HTTP APIs and expose the OpenAI-compatible chat and SSE contracts. Keys belong to the gateway; tenant identity comes from a stored key digest.
 
 ```mermaid
 flowchart LR
-  SDK[OpenAI SDK] --> GW[FastAPI gateway]
-  GW --> PG[(PostgreSQL: teams, keys, model catalog, policies)]
-  GW --> R[(Redis: eval issuance limiter)]
+  SDK[Client] --> GW[Authenticated gateway]
+  GW --> PG[(PostgreSQL: policies, prices, reservations, ledger)]
+  GW --> R[(Redis: RPM, leases, breakers)]
   GW --> A[Anthropic adapter]
   GW --> G[Gemini adapter]
-  A --> AN[Anthropic Messages API]
-  G --> GM[Gemini GenerateContent API]
+  A --> AN[Anthropic API]
+  G --> GM[Gemini API]
 ```
 
-The application resolves bearer key digests from PostgreSQL for every chat. It selects an explicitly known enabled model or the authenticated team's temporary primary model for an unknown name. It validates the DTO, body bounds and basic model capabilities before calling an adapter. The adapters translate native chat and tool messages into the OpenAI-compatible schema, and stream normalized events incrementally. The gateway waits for a meaningful initial event before committing SSE and stops with a safe error after a committed stream fails. Each response gets a new request identifier. Clients close their lifespan-managed DB, Redis and HTTP pools at shutdown.
+## Routing and execution
 
-The default registry reads key/model configuration from the gateway process environment. Credentials are never stored with model catalog rows. When a key exists and no model is explicitly configured, its default model is the verified low-cost model. For normal real traffic chat admission deliberately fails closed until mandatory privacy and durable accounting controls are implemented. The approved real integration uses a dedicated loopback application with a bounded network transport and only synthetic prompts. The local dependency-injection tests use isolated HTTP fixtures.
+Each request loads the team's versioned policy and filters enabled, allowed models by capability, context and output limits before ranking. Cheapest uses a conservative request-specific token estimate and the pinned price tier; fastest uses observed nonstream latency or stream time-to-first-token and labelled cold-start priors; best-quality uses a scoped approved score or labelled bootstrap order. A known disallowed model is rejected. An unknown model, including `auto`, uses the team policy.
 
-The model catalog supports enabled/capability checks and a temporary primary selection per team. Full policy ranking, retry/fallback, durable budget enforcement, privacy enforcement and observability are later milestones. Signed Gemini reasoning state is rejected; the tested 2.5 Flash-Lite model provided no required signature. Generalized signed conversation replay needs tenant-scoped state handling before supporting those modes. The approved Haiku 5.5 text/tool path disables adaptive thinking. Production deployment and public acceptance remain pending.
+The gateway owns a bounded attempt schedule, backoff and deadline. Redis coordinates provider and credential circuit breakers, one half-open probe, per-key RPM, and expiring global, team and provider leases. Request-local chaos excludes the named provider without recording a fictitious call or modifying shared health. An SSE response can fall back before its first meaningful event; after commitment an interruption ends the stream without a success marker or provider switch. No SDK retries are hidden under the gateway policy.
 
-See [README.md](README.md) for the verified milestone and remaining acceptance gates.
+Tool-call origins are stored per tenant with an expiry and pin follow-up history to the original provider and returned model. Unknown external tool histories disable fallback. Signed Anthropic thinking and Gemini reasoning state are rejected rather than invented or discarded. These restrictions and provider-specific state mean tool histories cannot generally be replayed to an arbitrary fallback provider.
+
+## Financial safety
+
+PostgreSQL is authoritative. Before each network attempt, a transaction locks global then team budget periods, reserves tokens and INR using immutable price/FX snapshots, and commits the possibly-sent state. The reservation uses the highest configured input-category rate. Successful provider-reported usage, including known cached-token categories, is settled once into the ledger using Decimal arithmetic; interrupted, missing or otherwise unpriceable usage remains held for audited reconciliation. Price-tier or reservation discrepancies block admission until reviewed. A recovery worker releases only provably unsent stale attempts and holds possibly-sent attempts; it never replays them. Financial or mandatory Redis admission dependency failures fail closed. Lease owners and bounded expirations handle cancellation and process loss.
+
+`scripts/configure_catalog.py` installs explicitly supplied, versioned pricing and exchange-rate snapshots; it does not fetch an exchange rate. `scripts/reconcile_finance.py` is a local operator tool with dry-run defaults. Its statement settlement requires an operator-provided amount and evidence reference; it does not retrieve provider invoices automatically. Redis-backed accounting pause and an active-lease barrier coordinate recovery across instances.
+
+## Deployment boundary
+
+General real-provider chat and production readiness remain disabled until mandatory privacy controls are implemented. The local tests inject deterministic HTTP transports. An owner-approved, bounded synthetic-prompt smoke injected real network transports into a loopback-only application and verified both forced-fallback directions; this was not a public deployment. No hosted CI or public release is claimed. See [README.md](README.md) and [AI_USAGE_LOG.md](AI_USAGE_LOG.md) for verification and status.

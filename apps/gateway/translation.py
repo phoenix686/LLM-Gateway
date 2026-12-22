@@ -7,6 +7,16 @@ import json
 from typing import Any
 
 
+def anthropic_usage_details(usage):
+    details = {'cached_tokens': usage.get('cache_read_input_tokens', 0),
+               'cache_write_tokens': usage.get('cache_creation_input_tokens', 0)}
+    breakdown = usage.get('cache_creation')
+    if isinstance(breakdown, dict):
+        details['cache_write_5m_tokens'] = breakdown.get('ephemeral_5m_input_tokens')
+        details['cache_write_1h_tokens'] = breakdown.get('ephemeral_1h_input_tokens')
+    return details
+
+
 def anthropic_request(request: dict[str, Any], model: str) -> dict[str, Any]:
     system = []
     messages = []
@@ -58,6 +68,8 @@ def anthropic_request(request: dict[str, Any], model: str) -> dict[str, Any]:
 
 
 def anthropic_response(response: dict[str, Any]) -> dict[str, Any]:
+    if any(block.get('type') in ('thinking', 'redacted_thinking') for block in response['content']):
+        raise ValueError('unsupported signed conversation state')
     text = ''.join(block['text'] for block in response['content'] if block['type'] == 'text')
     calls = [{'id': block['id'], 'type': 'function', 'function': {'name': block['name'],
               'arguments': json.dumps(block['input'], separators=(',', ':'))}}
@@ -70,10 +82,13 @@ def anthropic_response(response: dict[str, Any]) -> dict[str, Any]:
         raise ValueError('unsupported provider finish reason')
     usage = response['usage']
     input_tokens = usage['input_tokens'] + usage.get('cache_creation_input_tokens', 0) + usage.get('cache_read_input_tokens', 0)
+    normalized_usage = {'prompt_tokens': input_tokens, 'completion_tokens': usage['output_tokens'],
+                        'total_tokens': input_tokens + usage['output_tokens']}
+    if usage.get('cache_read_input_tokens') or usage.get('cache_creation_input_tokens'):
+        normalized_usage['prompt_tokens_details'] = anthropic_usage_details(usage)
     return {'id': response['id'], 'object': 'chat.completion', 'model': response['model'],
             'choices': [{'index': 0, 'message': message, 'finish_reason': reason}],
-            'usage': {'prompt_tokens': input_tokens, 'completion_tokens': usage['output_tokens'],
-                      'total_tokens': input_tokens + usage['output_tokens']}}
+            'usage': normalized_usage}
 
 
 def gemini_request(request: dict[str, Any]) -> dict[str, Any]:
@@ -135,8 +150,14 @@ def gemini_response(response: dict[str, Any], model: str) -> dict[str, Any]:
     if calls:
         message['tool_calls'] = calls
     usage = response['usageMetadata']
+    if not isinstance(response.get('modelVersion'), str) or not response['modelVersion']:
+        raise ValueError('provider model missing')
+    normalized_usage = {'prompt_tokens': usage['promptTokenCount'],
+                        'completion_tokens': usage['totalTokenCount'] - usage['promptTokenCount'],
+                        'total_tokens': usage['totalTokenCount']}
+    if usage.get('cachedContentTokenCount'):
+        normalized_usage['prompt_tokens_details'] = {'cached_tokens': usage['cachedContentTokenCount']}
     return {'id': response.get('responseId', 'chatcmpl-' + uuid.uuid4().hex), 'object': 'chat.completion',
-            'model': response.get('modelVersion', model),
+            'model': response['modelVersion'],
             'choices': [{'index': 0, 'message': message, 'finish_reason': 'tool_calls' if calls else ('length' if finish == 'MAX_TOKENS' else 'stop')}],
-            'usage': {'prompt_tokens': usage['promptTokenCount'], 'completion_tokens': usage['totalTokenCount'] - usage['promptTokenCount'],
-                      'total_tokens': usage['totalTokenCount']}}
+            'usage': normalized_usage}

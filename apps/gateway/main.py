@@ -7,20 +7,49 @@ from uuid import uuid4
 from contextlib import asynccontextmanager, AsyncExitStack
 
 import httpx
+import anyio
 import redis.asyncio as redis
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
+from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import create_async_engine
 from .request_models import Team, Chat
-from .keys import issue_key, authenticate
+from .keys import issue_key, key_digest
 from .providers import ProviderError, ProviderTimeout
 from .registry import ProviderConfig, configured_providers, construct_providers
+from .catalog import CatalogUnavailable, ModelDenied, NoCompatibleModel, bootstrap_test_catalog
+from .budgets import InvalidAttempt, ReconciliationRequired
+from .execution import AdmissionRejected, admit, complete, open_stream, finalise_safely
+from .recovery import recovery_worker
+from .tool_origins import InvalidToolOrigin
 
 def error(status, code, message):
     return JSONResponse(status_code=status, content={'error':{'message':message,'type':'authentication_error' if status==401 else 'rate_limit_error' if status==429 else 'invalid_request_error' if status<500 else 'server_error','code':code,'param':None}})
+
+class RequestIdMiddleware:
+    """Attach a server-generated ID without introducing an extra task boundary."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        request_id = str(uuid4()).encode("ascii")
+        scope.setdefault("state", {})["request_id"] = request_id.decode("ascii")
+
+        async def with_request_id(message):
+            if message["type"] == "http.response.start":
+                headers = [(name, value) for name, value in message.get("headers", [])
+                           if name.lower() != b"x-request-id"]
+                message["headers"] = headers + [(b"x-request-id", request_id)]
+            await send(message)
+
+        return await self.app(scope, receive, with_request_id)
+
 
 class RequestSizeLimit:
     """Bound JSON body buffering before validation or upstream dispatch."""
@@ -56,42 +85,90 @@ class RequestSizeLimit:
         return await self.app(scope, replay, send)
 
 
-def create_app(*, upstream_transport=None, synthetic_models=None):
+def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace=None):
     @asynccontextmanager
     async def lifespan(app):
         async with AsyncExitStack() as stack:
-            engine = create_async_engine(os.environ['DATABASE_URL'], pool_pre_ping=True,pool_size=5,max_overflow=0)
+            engine = create_async_engine(os.environ['DATABASE_URL'], pool_pre_ping=True, pool_size=5, max_overflow=0,
+                                         pool_timeout=3, connect_args={"timeout":3, "command_timeout":5})
             stack.push_async_callback(engine.dispose)
             cache = redis.from_url(os.environ['REDIS_URL'],socket_connect_timeout=2,socket_timeout=2)
             stack.push_async_callback(cache.aclose)
             client = await stack.enter_async_context(httpx.AsyncClient(transport=upstream_transport,timeout=httpx.Timeout(30,connect=5),limits=httpx.Limits(max_connections=20)))
             app.state.engine,app.state.redis,app.state.http=engine,cache,client
             app.state.hooks=os.getenv('ENABLE_EVAL_HOOKS','false').lower()=='true'
+            app.state.financial_paused=False
             if upstream_transport is not None:
                 configs=[ProviderConfig(provider, model, 'synthetic-key') for provider,model in (synthetic_models or {}).items()]
             else:
                 configs=configured_providers()
             app.state.providers=construct_providers(client,configs)
+            app.state.provider_clients={name:adapter for name,adapter in app.state.providers.values()}
+            app.state.synthetic_catalog=bool(configs) and upstream_transport is not None and all(config.model.startswith('test-') for config in configs)
+            app.state.namespace=(test_namespace or ('tomato:test:'+uuid4().hex if app.state.synthetic_catalog else 'tomato')) if upstream_transport is not None else 'tomato'
             async with engine.begin() as conn:
                 for config in configs:
                     await conn.execute(
                         text("INSERT INTO models (id,provider,upstream_model_id,capabilities,enabled) VALUES (:id,:provider,:id,CAST(:capabilities AS JSON),true) ON CONFLICT (id) DO NOTHING"),
                         {'id':config.model,'provider':config.provider,'capabilities':json.dumps({'chat':True,'tools':True})})
-            yield
+                if app.state.synthetic_catalog:
+                    await bootstrap_test_catalog(conn, app.state.providers)
+            stop_recovery = asyncio.Event()
+            recovery_task = asyncio.create_task(recovery_worker(engine, stop_recovery))
+            try:
+                yield
+            finally:
+                stop_recovery.set()
+                try:
+                    await asyncio.wait_for(recovery_task, timeout=5)
+                except TimeoutError:
+                    recovery_task.cancel()
+                    await asyncio.gather(recovery_task, return_exceptions=True)
+
 
     app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 
-    @app.middleware('http')
-    async def correlation(request, call_next):
-        response=await call_next(request)
-        response.headers['X-Request-ID']=str(uuid4())
-        return response
-
     app.add_middleware(RequestSizeLimit)
+    app.add_middleware(RequestIdMiddleware)
 
     @app.exception_handler(SQLAlchemyError)
     async def database_error(request, exc):
         return error(503,'dependency_unavailable','Database unavailable')
+
+    @app.exception_handler(RedisError)
+    async def redis_error(request, exc):
+        return error(503,'dependency_unavailable','Admission authority unavailable')
+
+    @app.exception_handler(AdmissionRejected)
+    async def admission_error(request, exc):
+        response=error(exc.status,exc.code,exc.message)
+        if exc.retry_after is not None:
+            response.headers['Retry-After']=str(exc.retry_after)
+        return response
+
+    @app.exception_handler(InvalidToolOrigin)
+    async def invalid_tool_origin(request, exc):
+        return error(400,'invalid_request_error','Tool call origin is unavailable or incompatible')
+
+    @app.exception_handler(InvalidAttempt)
+    async def invalid_attempt(request, exc):
+        return error(503,'dependency_unavailable','Financial accounting unavailable')
+
+    @app.exception_handler(ReconciliationRequired)
+    async def reconciliation_required(request, exc):
+        return error(503,'dependency_unavailable','Financial reconciliation required')
+
+    @app.exception_handler(CatalogUnavailable)
+    async def catalog_error(request, exc):
+        return error(503,'dependency_unavailable','Routing configuration unavailable')
+
+    @app.exception_handler(NoCompatibleModel)
+    async def incompatible_model(request, exc):
+        return error(400,'unsupported_parameter','No eligible model supports the request')
+
+    @app.exception_handler(ModelDenied)
+    async def model_denied(request, exc):
+        return error(403,'model_not_allowed','Model is not allowed or compatible')
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request, exc):
@@ -120,16 +197,22 @@ def create_app(*, upstream_transport=None, synthetic_models=None):
         if not app.state.hooks:
             return error(404,'not_found','Not found')
         async with app.state.engine.connect() as conn:
-            enabled=set((await conn.execute(text('SELECT id FROM models WHERE enabled = true'))).scalars())
-        return {'providers':list(dict.fromkeys(name for model,(name,_) in app.state.providers.items() if model in enabled))}
+            rows=(await conn.execute(text('SELECT id,provider FROM models WHERE enabled = true'))).mappings().all()
+        available={row['provider'] for row in rows if row['provider'] in app.state.provider_clients
+                   and (not app.state.synthetic_catalog or row['id'] in app.state.providers)}
+        return {'providers':[name for name in app.state.provider_clients if name in available]}
 
     @app.post('/api/eval/team')
     async def team(body: Team | None=None):
         if not app.state.hooks:
             return error(404,'not_found','Not found')
         async with app.state.engine.connect() as conn:
-            enabled=set((await conn.execute(text('SELECT id FROM models WHERE enabled = true'))).scalars())
+            rows=(await conn.execute(text('SELECT id,provider FROM models WHERE enabled = true ORDER BY id'))).mappings().all()
+        enabled=[row['id'] for row in rows if row['provider'] in app.state.provider_clients
+                 and (not app.state.synthetic_catalog or row['id'] in app.state.providers)]
         primary=next((model for model in app.state.providers if model in enabled),None)
+        if primary is None and enabled:
+            primary=enabled[0]
         if primary is None:
             return error(503,'provider_unavailable','No configured providers')
         limit=int(os.getenv('TEST_TEAM_CREATION_RPM','20'))
@@ -147,62 +230,54 @@ def create_app(*, upstream_transport=None, synthetic_models=None):
         async with app.state.engine.begin() as conn:
             await conn.execute(text('INSERT INTO teams (id,name,rpm,budget_inr,blocked_topics) VALUES (:id,:name,:rpm,:budget,CAST(:topics AS JSON))'),{'id':team_id,'name':'eval-'+str(team_id),'rpm':settings.rpm,'budget':settings.budget_inr,'topics':json.dumps(settings.blocked_topics)})
             await conn.execute(text('INSERT INTO team_keys (id,team_id,digest) VALUES (:id,:team,:digest)'),{'id':uuid4(),'team':team_id,'digest':digest})
-            await conn.execute(text('INSERT INTO policies (id,team_id,version,primary_model_id) VALUES (:id,:team,1,:model)'),{'id':uuid4(),'team':team_id,'model':primary})
+            await conn.execute(text("""
+                INSERT INTO policies (id,team_id,version,primary_model_id,allowed_models,strategy)
+                VALUES (:id,:team,1,:model,CAST(:allowed AS JSON),'cheapest')
+                """),{'id':uuid4(),'team':team_id,'model':primary,
+                      'allowed':json.dumps(enabled)})
         return {'api_key':key}
 
     @app.post('/v1/chat/completions')
     async def chat(request:Request,body:Chat):
         authorization=request.headers.get('authorization','')
+        value=authorization[7:] if authorization.lower().startswith('bearer ') else ''
+        if not value.startswith('tm_') or len(value)>128:
+            return error(401,'invalid_api_key','Invalid API key')
         async with app.state.engine.connect() as conn:
-            team_id=await authenticate(conn,authorization[7:] if authorization.lower().startswith('bearer ') else '')
-            if not team_id:
-                return error(401,'invalid_api_key','Invalid API key')
-            primary=(await conn.execute(text('SELECT primary_model_id FROM policies WHERE team_id=:team ORDER BY version DESC LIMIT 1'),{'team':team_id})).scalar_one_or_none()
-            known=(await conn.execute(text('SELECT id,enabled FROM models WHERE id=:model'),{'model':body.model})).mappings().one_or_none()
-            model=body.model if known else primary
-            catalog=(await conn.execute(text('SELECT enabled,capabilities FROM models WHERE id=:model'),{'model':model})).mappings().one_or_none()
-        if catalog and not catalog['enabled']:
-            return error(403,'model_not_allowed','Model unavailable for team')
-        if catalog and body.tools and not catalog['capabilities'].get('tools'):
-            return error(400,'unsupported_parameter','Model does not support tools')
-        if model == 'claude-haiku-5-5' and (body.temperature is not None or body.top_p is not None):
-            return error(400,'unsupported_parameter','Model does not support sampling parameters')
+            identity=(await conn.execute(text("""
+                SELECT t.id AS team_id,t.rpm,k.id AS key_id
+                FROM teams t JOIN team_keys k ON k.team_id=t.id
+                WHERE k.digest=:digest AND k.revoked_at IS NULL AND t.enabled=true
+                """),{'digest':key_digest(value)})).mappings().one_or_none()
+        if not identity:
+            return error(401,'invalid_api_key','Invalid API key')
+        chaos=None
         if app.state.hooks and request.headers.get('X-Tomato-Chaos'):
-            return error(400,'unsupported_parameter','Chaos dispatch is scheduled for Milestone 2')
-        if model not in app.state.providers:
-            return error(503,'provider_unavailable','Provider unavailable')
-        # Normal real traffic stays closed until privacy and financial admission exist.
-        # Only explicitly injected, bounded integration transports can dispatch on Day 1.
+            header=request.headers['X-Tomato-Chaos']
+            available=set(app.state.provider_clients)
+            if not header.startswith('fail-provider=') or header[len('fail-provider='):] not in available:
+                return error(400,'invalid_chaos','Invalid chaos header')
+            chaos=header[len('fail-provider='):]
+        # Mandatory production privacy controls are implemented in the next milestone.
         if upstream_transport is None:
             return error(503,'dependency_unavailable','Gateway safety controls unavailable')
-        provider,adapter=app.state.providers[model]
+        payload=body.model_dump(exclude_none=True)
+        context=await admit(app,team_id=identity['team_id'],key_id=identity['key_id'],
+                            rpm=identity['rpm'],body=payload,chaos=chaos,namespace=app.state.namespace,
+                            request_id=request.state.request_id)
         if body.stream:
-            iterator=adapter.stream(body.model_dump(exclude_none=True))
-            prefetched=[]
             try:
-                async with asyncio.timeout(60):
-                    while True:
-                        event=await anext(iterator)
-                        prefetched.append(event)
-                        delta,finish,_=event
-                        if delta.get('content') or delta.get('tool_calls') or finish:
-                            break
-                        if len(prefetched)>16:
-                            raise ProviderError('Invalid initial stream')
-            except (ProviderTimeout, TimeoutError):
-                await iterator.aclose()
-                return error(504,'deadline_exceeded','Provider deadline exceeded')
-            except (ProviderError, StopAsyncIteration):
-                await iterator.aclose()
-                return error(503,'provider_unavailable','Provider unavailable')
+                opened=await open_stream(context)
             except BaseException:
-                await iterator.aclose()
+                await finalise_safely(context.leases.close())
                 raise
             completion_id='chatcmpl-'+uuid4().hex
             created=int(time.time())
             async def chunks():
                 def frame(delta, finish, usage):
-                    base={'id':completion_id,'object':'chat.completion.chunk','created':created,'model':model,'choices':[{'index':0,'delta':delta,'finish_reason':finish}]}
+                    base={'id':completion_id,'object':'chat.completion.chunk','created':created,
+                          'model':opened.actual_model,
+                          'choices':[{'index':0,'delta':delta,'finish_reason':finish}]}
                     if body.stream_options and body.stream_options.include_usage:
                         base['usage']=None
                     yield 'data: '+json.dumps(base)+'\n\n'
@@ -210,29 +285,35 @@ def create_app(*, upstream_transport=None, synthetic_models=None):
                         base.update(choices=[],usage=usage)
                         yield 'data: '+json.dumps(base)+'\n\n'
                 try:
-                    for event in prefetched:
-                        for value in frame(*event):
-                            yield value
-                    async for event in iterator:
+                    async for event in opened.events():
                         for value in frame(*event):
                             yield value
                     yield 'data: [DONE]\n\n'
-                except ProviderError as exc:
-                    code='deadline_exceeded' if isinstance(exc,ProviderTimeout) else 'provider_unavailable'
-                    yield 'data: '+json.dumps({'error':{'message':'Provider stream failed','type':'server_error','code':code,'param':None}})+'\n\n'
+                except (AdmissionRejected, InvalidToolOrigin, ProviderError, SQLAlchemyError, RedisError, TimeoutError):
+                    yield 'data: '+json.dumps({'error':{'message':'Provider stream failed',
+                          'type':'server_error','code':'provider_unavailable','param':None}})+'\n\n'
                 finally:
-                    await iterator.aclose()
-            return StreamingResponse(chunks(),media_type='text/event-stream',headers={'X-Tomato-Provider':provider,'X-Tomato-Cache':'bypass','Cache-Control':'no-cache','X-Accel-Buffering':'no'})
-
+                    with anyio.CancelScope(shield=True):
+                        await context.leases.close()
+            response_headers={'X-Tomato-Provider':opened.selected.candidate.provider,
+                              'X-Tomato-Cache':'bypass','Cache-Control':'no-cache',
+                              'X-Accel-Buffering':'no',
+                              'X-Tomato-Fallback-Count':str(int(opened.selected.candidate.model_id !=
+                                                               context.routing.models[0].candidate.model_id))}
+            if chaos:
+                response_headers['X-Tomato-Chaos-Excluded']=chaos
+            return StreamingResponse(chunks(),media_type='text/event-stream',headers=response_headers)
         try:
-            async with asyncio.timeout(30):
-                result=await adapter.complete(body.model_dump(exclude_none=True))
-        except (ProviderTimeout, TimeoutError):
-            return error(504,'deadline_exceeded','Provider deadline exceeded')
-        except ProviderError:
-            return error(503,'provider_unavailable','Provider unavailable')
+            selected,result=await complete(context)
+        finally:
+            await finalise_safely(context.leases.close())
         result['created']=int(time.time())
-        return JSONResponse(content=result,headers={'X-Tomato-Provider':provider,'X-Tomato-Cache':'bypass'})
+        response_headers={'X-Tomato-Provider':selected.candidate.provider,'X-Tomato-Cache':'bypass',
+                          'X-Tomato-Fallback-Count':str(int(selected.candidate.model_id !=
+                                                           context.routing.models[0].candidate.model_id))}
+        if chaos:
+            response_headers['X-Tomato-Chaos-Excluded']=chaos
+        return JSONResponse(content=result,headers=response_headers)
 
     return app
 

@@ -31,7 +31,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(result['usage']['total_tokens'], 3)
 
     def test_gemini_native_http(self):
-        client = FakeClient({'candidates': [{'content': {'parts': [{'text': 'ok'}]}, 'finishReason': 'STOP'}], 'usageMetadata': {'promptTokenCount': 2, 'candidatesTokenCount': 1, 'totalTokenCount': 3}})
+        client = FakeClient({'modelVersion':'test','candidates': [{'content': {'parts': [{'text': 'ok'}]}, 'finishReason': 'STOP'}], 'usageMetadata': {'promptTokenCount': 2, 'candidatesTokenCount': 1, 'totalTokenCount': 3}})
         result = run_immediate(GeminiProvider(client, 'synthetic-key', 'test').complete({'messages': [{'role': 'user', 'content': 'hello'}]}))
         self.assertEqual(client.last[0], 'https://generativelanguage.googleapis.com/v1beta/models/test:generateContent')
         self.assertEqual(result['choices'][0]['message']['content'], 'ok')

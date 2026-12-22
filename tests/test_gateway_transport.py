@@ -21,7 +21,7 @@ class WaitingStream(httpx.AsyncByteStream):
         self.closed=asyncio.Event()
 
     async def __aiter__(self):
-        yield frame({"type":"message_start","message":{"usage":{"input_tokens":3}}})
+        yield frame({"type":"message_start","message":{"model":"test-anthropic","usage":{"input_tokens":3}}})
         yield frame({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"first"}})
         await asyncio.Event().wait()
 
@@ -61,6 +61,22 @@ async def test_socket_stream_incremental_and_disconnect(monkeypatch):
                     else:
                         pytest.fail("first content never reached client")
             await asyncio.wait_for(upstream.closed.wait(),3)
+            from apps.gateway.keys import key_digest
+            from sqlalchemy import text
+            async with asyncio.timeout(3):
+                while True:
+                    async with app.state.engine.connect() as connection:
+                        status=(await connection.execute(text("""
+                            SELECT a.status FROM usage_attempts a JOIN team_keys k ON k.team_id=a.team_id
+                            WHERE k.digest=:digest ORDER BY a.created_at DESC LIMIT 1
+                        """), {"digest":key_digest(key)})).scalar_one_or_none()
+                    if status=="UNKNOWN":
+                        break
+                    await asyncio.sleep(.05)
+            team_keys=await app.state.redis.keys(app.state.namespace+":team:*")
+            provider_keys=await app.state.redis.keys(app.state.namespace+":provider:*")
+            assert all(count==0 for count in await asyncio.gather(
+                *(app.state.redis.zcard(item) for item in [*team_keys,*provider_keys])))
     finally:
         server.should_exit=True
         await asyncio.wait_for(task,4)
@@ -90,14 +106,14 @@ async def test_provider_error_and_oversized_body(monkeypatch):
             response=await client.post("/v1/chat/completions",headers=auth,json={**request,"stream":True})
             assert response.status_code==503
             assert "private-synthetic-upstream" not in response.text
-            assert len(calls)==2
+            assert len(calls)==3  # Two attempts, then breaker opens on the third failure.
 
 @pytest.mark.parametrize("initial_content",[False,True])
 async def test_malformed_stream_commits_only_after_content(monkeypatch,initial_content):
     if not os.getenv("RUN_LOCAL_INFRA_TESTS"):
         pytest.skip("local infrastructure required")
     monkeypatch.setenv("ENABLE_EVAL_HOOKS","true")
-    data=frame({"type":"message_start","message":{"usage":{"input_tokens":3}}})
+    data=frame({"type":"message_start","message":{"model":"test-anthropic","usage":{"input_tokens":3}}})
     if initial_content:
         data+=frame({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"first"}})
     data+=b"data: malformed-private-synthetic\n\n"

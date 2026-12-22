@@ -2,13 +2,18 @@
 import re
 import asyncio
 from .streaming import anthropic_events, gemini_events
+from .resilience import Failure, classify_failure
 from typing import Any, Protocol, AsyncIterator
 import httpx
 from .translation import anthropic_request, anthropic_response, gemini_request, gemini_response
 
 
 class ProviderError(Exception):
-    """Safe error that never includes provider response bodies or credentials."""
+    """Safe provider failure with no upstream response body or credentials."""
+
+    def __init__(self, message, failure=None):
+        super().__init__(message)
+        self.failure = failure or Failure("invalid_response", False)
 
 
 class ProviderTimeout(ProviderError):
@@ -32,9 +37,9 @@ class AnthropicProvider:
             response.raise_for_status()
             return anthropic_response(response.json())
         except httpx.TimeoutException:
-            raise ProviderTimeout('Provider deadline exceeded') from None
-        except (httpx.HTTPError, KeyError, TypeError, ValueError):
-            raise ProviderError('Provider request failed') from None
+            raise ProviderTimeout('Provider deadline exceeded', Failure('timeout', True)) from None
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            raise ProviderError('Provider request failed', classify_failure(exc)) from None
 
     async def stream(self, request):
         try:
@@ -46,9 +51,9 @@ class AnthropicProvider:
                     async for event in anthropic_events(response):
                         yield event
         except (httpx.TimeoutException, TimeoutError):
-            raise ProviderTimeout('Provider deadline exceeded') from None
-        except (httpx.HTTPError, KeyError, TypeError, ValueError):
-            raise ProviderError('Provider stream failed') from None
+            raise ProviderTimeout('Provider deadline exceeded', Failure('timeout', True)) from None
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            raise ProviderError('Provider stream failed', classify_failure(exc)) from None
 
 
 class GeminiProvider:
@@ -65,9 +70,9 @@ class GeminiProvider:
             response.raise_for_status()
             return gemini_response(response.json(), self.model)
         except httpx.TimeoutException:
-            raise ProviderTimeout('Provider deadline exceeded') from None
-        except (httpx.HTTPError, KeyError, TypeError, ValueError):
-            raise ProviderError('Provider request failed') from None
+            raise ProviderTimeout('Provider deadline exceeded', Failure('timeout', True)) from None
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            raise ProviderError('Provider request failed', classify_failure(exc)) from None
 
     async def stream(self, request):
         try:
@@ -77,6 +82,6 @@ class GeminiProvider:
                     async for event in gemini_events(response):
                         yield event
         except (httpx.TimeoutException, TimeoutError):
-            raise ProviderTimeout('Provider deadline exceeded') from None
-        except (httpx.HTTPError, KeyError, TypeError, ValueError):
-            raise ProviderError('Provider stream failed') from None
+            raise ProviderTimeout('Provider deadline exceeded', Failure('timeout', True)) from None
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            raise ProviderError('Provider stream failed', classify_failure(exc)) from None

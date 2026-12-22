@@ -4,6 +4,7 @@ import httpx
 import pytest
 from openai import AsyncOpenAI
 from sqlalchemy import text
+from uuid import uuid4
 from apps.gateway.main import create_app
 from apps.gateway.keys import key_digest
 
@@ -18,7 +19,7 @@ def upstream(request):
     stream=data.get('stream') or 'streamGenerateContent' in request.url.path
     if anthropic:
         if stream:
-            events=[{'type':'message_start','message':{'usage':{'input_tokens':3}}},
+            events=[{'type':'message_start','message':{'model':'test-anthropic','usage':{'input_tokens':3}}},
                     {'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':'hel'}},
                     {'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':'lo'}},
                     {'type':'message_delta','delta':{'stop_reason':'end_turn'},'usage':{'output_tokens':2}},
@@ -26,10 +27,10 @@ def upstream(request):
             return httpx.Response(200,text=sse(events),headers={'content-type':'text/event-stream'})
         return httpx.Response(200,json={'id':'msg_test','model':'test-anthropic','content':[{'type':'text','text':'hello'}],'stop_reason':'end_turn','usage':{'input_tokens':3,'output_tokens':2}})
     if stream:
-        events=[{'candidates':[{'content':{'parts':[{'text':'hel'}]}}]},
+        events=[{'modelVersion':'test-gemini','candidates':[{'content':{'parts':[{'text':'hel'}]}}]},
                 {'candidates':[{'content':{'parts':[{'text':'lo'}]},'finishReason':'STOP'}],'usageMetadata':{'promptTokenCount':3,'candidatesTokenCount':2,'totalTokenCount':5}}]
         return httpx.Response(200,text=sse(events),headers={'content-type':'text/event-stream'})
-    return httpx.Response(200,json={'candidates':[{'content':{'parts':[{'text':'hello'}]},'finishReason':'STOP'}],'usageMetadata':{'promptTokenCount':3,'candidatesTokenCount':2,'totalTokenCount':5}})
+    return httpx.Response(200,json={'modelVersion':'test-gemini','candidates':[{'content':{'parts':[{'text':'hello'}]},'finishReason':'STOP'}],'usageMetadata':{'promptTokenCount':3,'candidatesTokenCount':2,'totalTokenCount':5}})
 
 async def test_gateway_sdk(monkeypatch):
     if not os.getenv('RUN_LOCAL_INFRA_TESTS'):
@@ -65,7 +66,7 @@ def tool_upstream(request):
         return upstream(request)
     if anthropic:
         return httpx.Response(200,json={'id':'msg_tool','model':'test-anthropic','content':[{'type':'tool_use','id':'call_test','name':'lookup','input':{'id':1}}],'stop_reason':'tool_use','usage':{'input_tokens':3,'output_tokens':2}})
-    return httpx.Response(200,json={'candidates':[{'content':{'parts':[{'functionCall':{'name':'lookup','args':{'id':1}}}]},'finishReason':'STOP'}],'usageMetadata':{'promptTokenCount':3,'candidatesTokenCount':2,'totalTokenCount':5}})
+    return httpx.Response(200,json={'modelVersion':'test-gemini','candidates':[{'content':{'parts':[{'functionCall':{'name':'lookup','args':{'id':1}}}]},'finishReason':'STOP'}],'usageMetadata':{'promptTokenCount':3,'candidatesTokenCount':2,'totalTokenCount':5}})
 
 @pytest.mark.parametrize('model',['test-anthropic','test-gemini'])
 async def test_tool_round_trip(monkeypatch,model):
@@ -117,14 +118,14 @@ async def test_streamed_tool_round_trip(monkeypatch,model):
         if 'tool_result' in json.dumps(data) or 'functionResponse' in json.dumps(data):
             return upstream(request)
         if request.url.host=='api.anthropic.com':
-            frames=[{'type':'message_start','message':{'usage':{'input_tokens':3}}},
+            frames=[{'type':'message_start','message':{'model':'test-anthropic','usage':{'input_tokens':3}}},
                 {'type':'content_block_start','index':0,'content_block':{'type':'tool_use','id':'call_test','name':'lookup','input':{}}},
                 {'type':'content_block_delta','index':0,'delta':{'type':'input_json_delta','partial_json':'{"id":'}},
                 {'type':'content_block_delta','index':0,'delta':{'type':'input_json_delta','partial_json':'1}'}},
                 {'type':'message_delta','delta':{'stop_reason':'tool_use'},'usage':{'output_tokens':2}},
                 {'type':'message_stop'}]
         else:
-            frames=[{'candidates':[{'content':{'parts':[{'functionCall':{'name':'lookup','args':{'id':1}}}]},'finishReason':'STOP'}],'usageMetadata':{'promptTokenCount':3,'totalTokenCount':5}}]
+            frames=[{'modelVersion':'test-gemini','candidates':[{'content':{'parts':[{'functionCall':{'name':'lookup','args':{'id':1}}}]},'finishReason':'STOP'}],'usageMetadata':{'promptTokenCount':3,'totalTokenCount':5}}]
         return httpx.Response(200,text=sse(frames),headers={'content-type':'text/event-stream'})
     app=create_app(upstream_transport=httpx.MockTransport(handler),synthetic_models={'anthropic':'test-anthropic','gemini':'test-gemini'})
     async with app.router.lifespan_context(app):
@@ -156,7 +157,10 @@ async def test_team_policy_isolation_and_persistence(monkeypatch):
             assert first!=second
         async with app.state.engine.begin() as conn:
             team=(await conn.execute(text('SELECT team_id FROM team_keys WHERE digest=:digest'),{'digest':key_digest(second)})).scalar_one()
-            await conn.execute(text("UPDATE policies SET primary_model_id='test-gemini' WHERE team_id=:team"),{'team':team})
+            await conn.execute(text("""
+                    INSERT INTO policies (id,team_id,version,primary_model_id,allowed_models,strategy)
+                    VALUES (:id,:team,2,'test-gemini',CAST(:allowed AS JSON),'cheapest')
+                    """), {'id':uuid4(),'team':team,'allowed':json.dumps(['test-gemini'])})
             settings=(await conn.execute(text('SELECT rpm,budget_inr FROM teams JOIN team_keys ON teams.id=team_keys.team_id WHERE digest=:digest'),{'digest':key_digest(first)})).one()
             assert settings.rpm==60 and settings.budget_inr==100
     restarted=make_app()
@@ -167,3 +171,42 @@ async def test_team_policy_isolation_and_persistence(monkeypatch):
                 response=await http.post('/v1/chat/completions',headers={'Authorization':'Bearer '+key},json=payload)
                 assert response.status_code==200
                 assert response.headers['X-Tomato-Provider']==expected
+
+async def test_exact_evaluator_contract_and_persistence(monkeypatch):
+    if not os.getenv("RUN_LOCAL_INFRA_TESTS"):
+        pytest.skip("local PostgreSQL and Redis required")
+    monkeypatch.setenv("ENABLE_EVAL_HOOKS", "true")
+    monkeypatch.setenv("TEST_DEFAULT_BUDGET_INR", "73")
+    app = create_app(upstream_transport=httpx.MockTransport(upstream),
+                     synthetic_models={"anthropic": "test-anthropic", "gemini": "test-gemini"})
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get("/api/eval/providers")
+            assert response.status_code == 200
+            assert response.json() == {"providers": ["anthropic", "gemini"]}
+            issued = []
+            for body in (None, {}, {"rpm": 0, "budget_inr": 0, "blocked_topics": ["synthetic"]}):
+                response = await client.post("/api/eval/team", **({} if body is None else {"json": body}))
+                assert response.status_code == 200
+                assert set(response.json()) == {"api_key"}
+                issued.append(response.json()["api_key"])
+            assert len(set(issued)) == 3
+            async with app.state.engine.connect() as conn:
+                for index, key in enumerate(issued):
+                    record = (await conn.execute(text(
+                        "SELECT t.rpm,t.budget_inr,t.blocked_topics FROM teams t "
+                        "JOIN team_keys k ON k.team_id=t.id WHERE k.digest=:digest"
+                    ), {"digest": key_digest(key)})).one()
+                    if index < 2:
+                        assert record.rpm == 60 and record.budget_inr == 73
+                    else:
+                        assert record.rpm == 0 and record.budget_inr == 0
+                        assert record.blocked_topics == ["synthetic"]
+                ids = (await conn.execute(text(
+                    "SELECT count(DISTINCT team_id) FROM team_keys WHERE digest IN (:a,:b,:c)"
+                ), dict(zip(("a", "b", "c"), map(key_digest, issued))))).scalar_one()
+                assert ids == 3
+            for index, key in enumerate(issued):
+                response = await client.post("/v1/chat/completions", headers={"Authorization": "Bearer " + key},
+                    json={"model":"auto", "messages":[{"role":"user", "content":"synthetic"}]})
+                assert response.status_code == (429 if index == 2 else 200)

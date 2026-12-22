@@ -29,7 +29,7 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(result['toolConfig']['functionCallingConfig']['mode'], 'ANY')
 
     def test_gemini_response(self):
-        result = gemini_response({'candidates': [{'content': {'parts': [{'functionCall': {'name': 'lookup', 'args': {'id': 1}}}]}, 'finishReason': 'STOP'}], 'usageMetadata': {'promptTokenCount': 3, 'candidatesTokenCount': 4, 'totalTokenCount': 7}}, 'test-model')
+        result = gemini_response({'modelVersion':'test-model','candidates': [{'content': {'parts': [{'functionCall': {'name': 'lookup', 'args': {'id': 1}}}]}, 'finishReason': 'STOP'}], 'usageMetadata': {'promptTokenCount': 3, 'candidatesTokenCount': 4, 'totalTokenCount': 7}}, 'test-model')
         self.assertEqual(result['choices'][0]['finish_reason'], 'tool_calls')
         self.assertEqual(result['usage']['total_tokens'], 7)
         self.assertEqual(result['choices'][0]['message']['tool_calls'][0]['function']['name'], 'lookup')
@@ -40,3 +40,9 @@ class TranslationTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+def test_anthropic_signed_reasoning_is_not_silently_discarded():
+    from apps.gateway.translation import anthropic_response
+    import pytest
+    with pytest.raises(ValueError, match="unsupported signed conversation state"):
+        anthropic_response({"content":[{"type":"thinking","thinking":"synthetic","signature":"synthetic"}]})

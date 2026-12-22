@@ -18,7 +18,7 @@ class Function(Strict):
     arguments: str
 
 class Call(Strict):
-    id: str
+    id: str = Field(min_length=1, max_length=256)
     type: Literal['function']
     function: Function
 
@@ -26,7 +26,7 @@ class Message(Strict):
     role: Literal['system','user','assistant','tool']
     content: str | None = None
     tool_calls: list[Call] | None = None
-    tool_call_id: str | None = None
+    tool_call_id: str | None = Field(None, min_length=1, max_length=256)
 
 class Definition(Strict):
     name: str = Field(pattern=r'^[a-zA-Z0-9_-]{1,64}$')

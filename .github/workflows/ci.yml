@@ -22,6 +22,7 @@ jobs:
       DATABASE_URL: postgresql+asyncpg://tomato:synthetic-local-only@127.0.0.1:15432/tomato
       REDIS_URL: redis://127.0.0.1:16379/0
       RUN_LOCAL_INFRA_TESTS: "1"
+      TEST_TEAM_CREATION_RPM: "500"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

@@ -1,6 +1,7 @@
 """Translate native SSE into incremental OpenAI deltas."""
 import json
 from uuid import uuid4
+from .translation import anthropic_usage_details
 
 
 async def events(response):
@@ -24,9 +25,13 @@ async def anthropic_events(response):
         if kind == 'message_start':
             message = event['message']
             usage.update(message['usage'])
-            yield {'role':'assistant'}, None, None
+            if not isinstance(message.get('model'), str) or not message['model']:
+                raise ValueError('provider model missing')
+            yield {'role':'assistant','_provider_model':message['model']}, None, None
         elif kind == 'content_block_start':
             block = event['content_block']
+            if block['type'] in ('thinking', 'redacted_thinking'):
+                raise ValueError('unsupported signed conversation state')
             if block['type'] == 'tool_use':
                 index = len(indices)
                 indices[event['index']] = index
@@ -35,6 +40,8 @@ async def anthropic_events(response):
                 yield {'content':block['text']}, None, None
         elif kind == 'content_block_delta':
             delta = event['delta']
+            if delta['type'] in ('thinking_delta', 'signature_delta'):
+                raise ValueError('unsupported signed conversation state')
             if delta['type'] == 'text_delta':
                 yield {'content':delta['text']}, None, None
             elif delta['type'] == 'input_json_delta':
@@ -47,7 +54,10 @@ async def anthropic_events(response):
                 raise ValueError('missing finish reason')
             prompt = usage['input_tokens'] + usage.get('cache_creation_input_tokens',0) + usage.get('cache_read_input_tokens',0)
             completion = usage['output_tokens']
-            yield {}, finish, {'prompt_tokens':prompt,'completion_tokens':completion,'total_tokens':prompt+completion}
+            normalized = {'prompt_tokens':prompt,'completion_tokens':completion,'total_tokens':prompt+completion}
+            if usage.get('cache_read_input_tokens') or usage.get('cache_creation_input_tokens'):
+                normalized['prompt_tokens_details'] = anthropic_usage_details(usage)
+            yield {}, finish, normalized
             return
         elif kind == 'error':
             raise ValueError('upstream error')
@@ -59,7 +69,15 @@ async def gemini_events(response):
     finish = None
     usage = None
     yield {'role':'assistant'}, None, None
+    actual_model = None
     async for event in events(response):
+        version = event.get('modelVersion')
+        if version:
+            if actual_model and actual_model != version:
+                raise ValueError('provider model changed during stream')
+            if not actual_model:
+                actual_model = version
+                yield {'_provider_model':version}, None, None
         if 'error' in event:
             raise ValueError('upstream error')
         for candidate in event.get('candidates',[]):
@@ -79,6 +97,8 @@ async def gemini_events(response):
         if 'usageMetadata' in event:
             data = event['usageMetadata']
             usage = {'prompt_tokens':data['promptTokenCount'],'completion_tokens':data['totalTokenCount']-data['promptTokenCount'],'total_tokens':data['totalTokenCount']}
+            if data.get('cachedContentTokenCount'):
+                usage['prompt_tokens_details'] = {'cached_tokens':data['cachedContentTokenCount']}
     if not finish:
         raise ValueError('incomplete stream')
     yield {}, finish, usage

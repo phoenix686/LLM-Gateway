@@ -22,8 +22,8 @@ from .admission import (FinancialAdmissionPaused, acquire_lease, breaker_admit, 
                         consume_rate_limit, release_lease, renew_lease)
 from .budgets import (BudgetExceeded, InvalidAttempt, hold_uncertain_usage, mark_possibly_sent,
                       mark_unknown, reserve_attempt, settle_attempt)
-from .catalog import RoutingRequest, conservative_input_tokens, resolve_routing
-from .pricing import amount_inr, amount_inr_categories, ensure_periods
+from .catalog import RoutingRequest, conservative_input_tokens, resolve_routing, load_price_tiers, price_for_tokens
+from .pricing import amount_inr, amount_inr_categories, ensure_periods, reservation_rates
 from .providers import ProviderError
 from .resilience import retry_delay
 from .tool_origins import InvalidToolOrigin, record_tool_origins, resolve_tool_origin
@@ -75,6 +75,14 @@ async def run_guarded(awaitable, deadline, *leases):
             if not task.done():
                 task.cancel()
         await asyncio.gather(operation, *watchers, return_exceptions=True)
+
+
+async def enforce_rate(app, *, key_id, rpm, namespace):
+    key = f"{namespace}:rpm:{key_id}"
+    if not await consume_rate_limit(app.state.redis, key, rpm):
+        ttl_ms = await app.state.redis.pttl(key)
+        retry_after = max(1, (ttl_ms + 999) // 1000) if ttl_ms > 0 else None
+        raise AdmissionRejected(429, "rate_limit_exceeded", "Rate limit exceeded", retry_after=retry_after)
 
 
 class LeaseSet:
@@ -150,6 +158,8 @@ class RequestContext:
     global_limit: Decimal
     global_token_limit: int
     request_id: UUID
+    price_as_of: datetime
+    price_tiers: dict
     attempt_ordinal: int = 0
 
 
@@ -157,6 +167,7 @@ async def admit(app, *, team_id, key_id, rpm, body, chaos, namespace, request_id
     if app.state.financial_paused or await app.state.redis.get(f"{namespace}:accounting:paused"):
         raise AdmissionRejected(503, "dependency_unavailable", "Financial reconciliation required")
     now = asyncio.get_running_loop().time()
+    price_as_of = datetime.now(timezone.utc)
     request = RoutingRequest(
         input_tokens=conservative_input_tokens(body),
         output_tokens=body.get("max_completion_tokens") or body.get("max_tokens") or 1024,
@@ -165,6 +176,7 @@ async def admit(app, *, team_id, key_id, rpm, body, chaos, namespace, request_id
     body["max_tokens"] = request.output_tokens
     body.pop("max_completion_tokens", None)
     async with app.state.engine.connect() as connection:
+        await connection.execution_options(isolation_level="REPEATABLE READ")
         origin = await resolve_tool_origin(connection, team_id=team_id, messages=body["messages"])
         requested_model = body["model"]
         if origin:
@@ -177,10 +189,13 @@ async def admit(app, *, team_id, key_id, rpm, body, chaos, namespace, request_id
                     requested_model=requested_model, request=request,
                     configured_models=set(app.state.providers),
                     configured_providers=set(app.state.provider_clients),
-                    synthetic=app.state.synthetic_catalog)
+                    synthetic=app.state.synthetic_catalog, as_of=price_as_of)
         if origin:
             pinned = replace(routing.models[0], native_model=origin[1])
             routing = replace(routing, models=(pinned,))
+        price_tiers = await load_price_tiers(connection,
+            model_ids={model.candidate.model_id for model in routing.models},
+            as_of=price_as_of, synthetic=app.state.synthetic_catalog)
     if any(message.get("tool_calls") or message.get("role") == "tool" for message in body["messages"]):
         # Provider-specific tool history cannot safely be replayed across providers.
         routing = type(routing)(routing.models[:1], routing.strategy, False, routing.policy_version,
@@ -194,11 +209,6 @@ async def admit(app, *, team_id, key_id, rpm, body, chaos, namespace, request_id
         raise AdmissionRejected(503, "dependency_unavailable", "Budget configuration unavailable")
     leases = LeaseSet(app.state.redis)
     try:
-        key = f"{namespace}:rpm:{key_id}"
-        if not await consume_rate_limit(app.state.redis, key, rpm):
-            ttl_ms = await app.state.redis.pttl(key)
-            retry_after = max(1, (ttl_ms + 999) // 1000) if ttl_ms > 0 else None
-            raise AdmissionRejected(429, "rate_limit_exceeded", "Rate limit exceeded", retry_after=retry_after)
         if not await leases.add(f"{namespace}:global", configured_limit("GATEWAY_MAX_INFLIGHT", "100"),
                                 pause_key=f"{namespace}:accounting:paused"):
             raise AdmissionRejected(503, "overloaded", "Gateway overloaded")
@@ -211,16 +221,19 @@ async def admit(app, *, team_id, key_id, rpm, body, chaos, namespace, request_id
         await leases.close()
         raise
     return RequestContext(app, team_id, body, routing, request, now + (60 if request.stream else 30),
-                          leases, namespace, chaos, global_limit, global_tokens, UUID(request_id))
+                          leases, namespace, chaos, global_limit, global_tokens, UUID(request_id), price_as_of, price_tiers)
 
 
 async def reserve(context, selected):
     attempt_id = uuid4()
     model = selected.candidate
-    input_rate = max(rate for rate in (model.input_usd_per_million, selected.cache_read_rate,
-                     selected.cache_write_5m_rate, selected.cache_write_1h_rate) if rate is not None)
+    reachable_tiers = [tier for tier in context.price_tiers.get(model.model_id, ())
+                       if tier['input_token_ceiling'] <= selected.price_input_ceiling]
+    if not reachable_tiers:
+        raise AdmissionRejected(503, "dependency_unavailable", "Price configuration unavailable")
+    input_rate, output_rate = reservation_rates(reachable_tiers)
     charge = amount_inr(context.request.input_tokens, context.request.output_tokens,
-                        input_rate, model.output_usd_per_million,
+                        input_rate, output_rate,
                         context.routing.fx_rate)
     context.attempt_ordinal += 1
     snapshot = {"model": model.model_id, "provider": model.provider,
@@ -229,6 +242,7 @@ async def reserve(context, selected):
                 "price_id": selected.price_id, "price_version": selected.price_version,
                 "input_usd_per_million": str(model.input_usd_per_million),
                 "output_usd_per_million": str(model.output_usd_per_million),
+                "reservation_input_rate":str(input_rate),"reservation_output_rate":str(output_rate),
                 "cache_read_usd_per_million": str(selected.cache_read_rate) if selected.cache_read_rate is not None else None,
                 "cache_write_5m_usd_per_million": str(selected.cache_write_5m_rate) if selected.cache_write_5m_rate is not None else None,
                 "cache_write_1h_usd_per_million": str(selected.cache_write_1h_rate) if selected.cache_write_1h_rate is not None else None,
@@ -259,13 +273,22 @@ async def settle(context, selected, attempt_id, usage, actual_model=None):
                 or usage.get("total_tokens", prompt + completion) != prompt + completion):
             await mark_unknown(connection, attempt_id, actual_model=actual_model)
             return
+        if (not context.app.state.synthetic_catalog and actual_model != selected.native_model):
+            # An unverified alias can carry different pricing; never guess a charge.
+            await hold_uncertain_usage(connection, attempt_id, actual_model=actual_model,
+                                       reported_usage=usage, block_admission=True)
+            return
         details = usage.get("prompt_tokens_details") or {}
         if prompt > selected.price_input_ceiling:
             # A provider can report more input than estimated; the selected tier is no longer authoritative.
             await hold_uncertain_usage(connection, attempt_id, actual_model=actual_model,
                                        reported_usage=usage, block_admission=True)
             return
-        model = selected.candidate
+        tier = price_for_tokens(context.price_tiers.get(selected.candidate.model_id, ()), prompt)
+        if tier is None:
+            await hold_uncertain_usage(connection, attempt_id, actual_model=actual_model,
+                                       reported_usage=usage, block_admission=True)
+            return
         cached = details.get("cached_tokens", 0)
         writes = details.get("cache_write_tokens", 0)
         write5 = details.get("cache_write_5m_tokens", 0 if not writes else None)
@@ -273,21 +296,27 @@ async def settle(context, selected, attempt_id, usage, actual_model=None):
         counts = (cached, writes, write5, write1)
         if (any(type(value) is not int or value < 0 for value in counts)
                 or cached + writes > prompt or write5 + write1 != writes
-                or (cached and selected.cache_read_rate is None)
-                or (write5 and selected.cache_write_5m_rate is None)
-                or (write1 and selected.cache_write_1h_rate is None)):
+                or (cached and tier['cache_read_usd_per_million'] is None)
+                or (write5 and tier['cache_write_5m_usd_per_million'] is None)
+                or (write1 and tier['cache_write_1h_usd_per_million'] is None)):
             await hold_uncertain_usage(connection, attempt_id, actual_model=actual_model,
                                        reported_usage=usage, block_admission=True)
             return
-        categories = [(prompt - cached - writes, model.input_usd_per_million),
-                      (completion, model.output_usd_per_million)]
-        for tokens, rate in ((cached, selected.cache_read_rate), (write5, selected.cache_write_5m_rate),
-                             (write1, selected.cache_write_1h_rate)):
+        categories = [(prompt - cached - writes, tier['input_usd_per_million']),
+                      (completion, tier['output_usd_per_million'])]
+        for tokens, rate in ((cached, tier['cache_read_usd_per_million']),
+                             (write5, tier['cache_write_5m_usd_per_million']),
+                             (write1, tier['cache_write_1h_usd_per_million'])):
             if tokens:
                 categories.append((tokens, rate))
         cost = amount_inr_categories(categories, context.routing.fx_rate)
+        settlement_price = {"price_id":str(tier['id']),"version":tier['version'],"source":tier['source'],
+            "input_token_ceiling":tier['input_token_ceiling'],
+            **{name:str(tier[name]) if tier[name] is not None else None for name in
+               ('input_usd_per_million','output_usd_per_million','cache_read_usd_per_million',
+                'cache_write_5m_usd_per_million','cache_write_1h_usd_per_million')}}
         await settle_attempt(connection, attempt_id, actual_tokens=prompt + completion, actual_inr=cost,
-                             actual_model=actual_model, reported_usage=usage)
+                             actual_model=actual_model, reported_usage=usage, settlement_price=settlement_price)
 
 
 @dataclass(frozen=True)
@@ -429,12 +458,15 @@ async def _finish_attempt(context, selected, acquired, usage, category, actual_m
         await acquired.lease.close()
 
 
-async def complete(context):
+async def complete(context, *, attempt_limit=3):
     last_failure = None
     exhausted_budget = False
     schedule = _schedule(context)
     previous = None
+    initial_attempts = context.attempt_ordinal
     for ordinal, selected in enumerate(schedule):
+        if context.attempt_ordinal >= 3 or context.attempt_ordinal - initial_attempts >= attempt_limit:
+            break
         if context.leases.lost.is_set():
             raise AdmissionRejected(503, "dependency_unavailable", "Admission authority unavailable")
         if previous and previous[0] == selected.candidate.model_id:
@@ -496,6 +528,7 @@ class OpenedStream:
     prefetched: list
     actual_model: str
     ttft_ms: float
+    schedule_index: int
 
     async def events(self):
         usage = None
@@ -552,11 +585,13 @@ class OpenedStream:
                     await record_latency(self.context, self.selected, self.ttft_ms, streaming=True)
 
 
-async def open_stream(context):
+async def open_stream(context, *, start_index=0):
     last_failure = None
     exhausted_budget = False
     previous = None
-    for selected in _schedule(context):
+    for schedule_index, selected in enumerate(_schedule(context)):
+        if schedule_index < start_index:
+            continue
         if context.leases.lost.is_set():
             raise AdmissionRejected(503, "dependency_unavailable", "Admission authority unavailable")
         if previous and previous[0] == selected.candidate.model_id:
@@ -595,7 +630,8 @@ async def open_stream(context):
                     meaningful = meaningful or bool(delta.get("content") or delta.get("tool_calls") or finish)
                     if meaningful and actual_model:
                         return OpenedStream(context, selected, acquired, upstream, buffered, actual_model,
-                                            (asyncio.get_running_loop().time() - acquired.started) * 1000)
+                                            (asyncio.get_running_loop().time() - acquired.started) * 1000,
+                                            schedule_index)
                     if len(buffered) > 16:
                         raise ProviderError("Invalid initial stream")
         except BaseException as exc:

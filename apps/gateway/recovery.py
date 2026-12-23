@@ -43,6 +43,13 @@ async def recovery_worker(engine, stop: asyncio.Event, *, interval_seconds=30):
     while not stop.is_set():
         try:
             await recover_stale_attempts(engine)
+            async with engine.begin() as connection:
+                await connection.execute(text("""
+                    DELETE FROM semantic_cache WHERE id IN (
+                        SELECT id FROM semantic_cache WHERE expires_at <= now()
+                        ORDER BY expires_at LIMIT 100
+                    )
+                """))
         except SQLAlchemyError:
             # Existing reservations are durable; a later scan can safely retry.
             pass

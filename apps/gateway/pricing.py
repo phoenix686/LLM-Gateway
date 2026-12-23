@@ -30,6 +30,17 @@ def amount_inr_categories(categories, fx_rate: Decimal) -> Decimal:
     return (total * fx_rate / Decimal(1_000_000)).quantize(NANOINR, rounding=ROUND_CEILING)
 
 
+def reservation_rates(tiers):
+    """Cover any lower actual tier and any configured input billing category."""
+    if not tiers:
+        raise ValueError("Reservation price tiers unavailable")
+    input_names = ('input_usd_per_million','cache_read_usd_per_million',
+                   'cache_write_5m_usd_per_million','cache_write_1h_usd_per_million')
+    inputs = [tier[name] for tier in tiers for name in input_names if tier[name] is not None]
+    outputs = [tier['output_usd_per_million'] for tier in tiers]
+    return max(inputs), max(outputs)
+
+
 def monthly_period(now: datetime):
     now = now.astimezone(timezone.utc)
     start = datetime(now.year, now.month, 1, tzinfo=timezone.utc)

@@ -22,7 +22,7 @@ class WaitingStream(httpx.AsyncByteStream):
 
     async def __aiter__(self):
         yield frame({"type":"message_start","message":{"model":"test-anthropic","usage":{"input_tokens":3}}})
-        yield frame({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"first"}})
+        yield frame({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"first " + "x"*1100}})
         await asyncio.Event().wait()
 
     async def aclose(self):
@@ -43,7 +43,8 @@ async def test_socket_stream_incremental_and_disconnect(monkeypatch):
     server=uvicorn.Server(uvicorn.Config(app,access_log=False,log_level="critical"))
     task=asyncio.create_task(server.serve(sockets=[listener]))
     try:
-        async with asyncio.timeout(4):
+        # The real local NLP model is warmed during the first application startup.
+        async with asyncio.timeout(30):
             while not server.started:
                 if task.done():
                     raise RuntimeError("local socket startup failed")
@@ -79,7 +80,7 @@ async def test_socket_stream_incremental_and_disconnect(monkeypatch):
                 *(app.state.redis.zcard(item) for item in [*team_keys,*provider_keys])))
     finally:
         server.should_exit=True
-        await asyncio.wait_for(task,4)
+        await asyncio.wait_for(task,10)
         listener.close()
 
 
@@ -115,7 +116,7 @@ async def test_malformed_stream_commits_only_after_content(monkeypatch,initial_c
     monkeypatch.setenv("ENABLE_EVAL_HOOKS","true")
     data=frame({"type":"message_start","message":{"model":"test-anthropic","usage":{"input_tokens":3}}})
     if initial_content:
-        data+=frame({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"first"}})
+        data+=frame({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"first " + "x"*1100}})
     data+=b"data: malformed-private-synthetic\n\n"
     app=create_app(upstream_transport=httpx.MockTransport(lambda request:httpx.Response(200,content=data)),synthetic_models={"anthropic":"test-anthropic"})
     async with app.router.lifespan_context(app):

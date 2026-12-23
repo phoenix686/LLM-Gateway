@@ -7,5 +7,6 @@ RUN pip install --no-cache-dir -r requirements.lock
 COPY pyproject.toml alembic.ini ./
 COPY apps/ ./apps/
 COPY migrations/ ./migrations/
+COPY scripts/ ./scripts/
 COPY tests/ ./tests/
 CMD ["python", "-m", "uvicorn", "apps.gateway.main:app", "--host", "127.0.0.1", "--port", "8000", "--no-access-log"]

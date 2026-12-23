@@ -22,10 +22,10 @@ async def test_real_catalog_prices_and_native_model_with_mock_transport(monkeypa
     monkeypatch.setenv("ENABLE_EVAL_HOOKS","true")
     def handler(request):
         if request.url.host=="api.anthropic.com":
-            return httpx.Response(200,json={"id":"msg_synthetic","model":"claude-resolved-synthetic",
+            return httpx.Response(200,json={"id":"msg_synthetic","model":"claude-haiku-5-5",
                 "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
                 "usage":{"input_tokens":3,"output_tokens":2}})
-        return httpx.Response(200,json={"modelVersion":"gemini-resolved-synthetic","candidates":[
+        return httpx.Response(200,json={"modelVersion":"gemini-2.5-flash-lite","candidates":[
             {"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],
             "usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}})
     app=create_app(upstream_transport=httpx.MockTransport(handler),
@@ -34,8 +34,8 @@ async def test_real_catalog_prices_and_native_model_with_mock_transport(monkeypa
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
             key=(await client.post("/api/eval/team",json={"budget_inr":1})).json()["api_key"]
-            expected=[("claude-haiku-5-5","claude-resolved-synthetic",Decimal("0.000120060")),
-                      ("gemini-2.5-flash-lite","gemini-resolved-synthetic",Decimal("0.000101589"))]
+            expected=[("claude-haiku-5-5","claude-haiku-5-5",Decimal("0.000120060")),
+                      ("gemini-2.5-flash-lite","gemini-2.5-flash-lite",Decimal("0.000101589"))]
             for model,native,amount in expected:
                 response=await client.post("/v1/chat/completions",headers={"Authorization":"Bearer "+key},
                     json={"model":model,"messages":[{"role":"user","content":"synthetic"}],"max_tokens":30})
@@ -65,15 +65,15 @@ async def test_cached_usage_settles_at_versioned_rates(monkeypatch, provider, mo
                    "cache_creation_input_tokens":5,"cache_creation":{
                        "ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":1}}
             if stream:
-                events=[{"type":"message_start","message":{"model":"claude-resolved","usage":usage}},
+                events=[{"type":"message_start","message":{"model":"claude-haiku-5-5","usage":usage}},
                         {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}},
                         {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}},
                         {"type":"message_stop"}]
                 return httpx.Response(200,text="".join("data: "+json.dumps(event)+"\n\n" for event in events))
-            return httpx.Response(200,json={"id":"synthetic","model":"claude-resolved",
+            return httpx.Response(200,json={"id":"synthetic","model":"claude-haiku-5-5",
                 "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
                 "usage":usage})
-        event={"modelVersion":"gemini-resolved","candidates":[
+        event={"modelVersion":"gemini-2.5-flash-lite","candidates":[
             {"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],
             "usageMetadata":{"promptTokenCount":13,"candidatesTokenCount":2,
                              "totalTokenCount":15,"cachedContentTokenCount":10}}
@@ -101,6 +101,35 @@ async def test_cached_usage_settles_at_versioned_rates(monkeypatch, provider, mo
                 reserve_rate,output_rate,Decimal("92.3532"))
 
 
+async def test_unmapped_real_provider_model_is_held_for_reconciliation(monkeypatch):
+    if not os.getenv('RUN_REAL_CATALOG_TESTS'):
+        pytest.skip('isolated real-price test catalog required')
+    monkeypatch.setenv('ENABLE_EVAL_HOOKS','true')
+    def handler(request):
+        return httpx.Response(200,json={'id':'msg_synthetic','model':'unmapped-model-v1',
+            'content':[{'type':'text','text':'ok'}],'stop_reason':'end_turn',
+            'usage':{'input_tokens':3,'output_tokens':2}})
+    app=create_app(upstream_transport=httpx.MockTransport(handler),
+        synthetic_models={'anthropic':'claude-haiku-5-5'},test_namespace='test:unmapped:'+uuid4().hex)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
+            key=(await client.post('/api/eval/team',json={'budget_inr':1})).json()['api_key']
+            response=await client.post('/v1/chat/completions',headers={'Authorization':'Bearer '+key},
+                json={'model':'claude-haiku-5-5','messages':[{'role':'user','content':'synthetic'}],'max_tokens':30})
+            assert response.status_code==200 and response.json()['model']=='unmapped-model-v1'
+            async with app.state.engine.begin() as connection:
+                row=(await connection.execute(text('''
+                    SELECT a.status,a.actual_model,a.global_period_id,a.team_period_id,
+                           a.reservation_exceeded FROM usage_attempts a JOIN team_keys k ON k.team_id=a.team_id
+                    WHERE k.digest=:digest
+                '''),{'digest':key_digest(key)})).mappings().one()
+                assert row['status']=='UNKNOWN' and row['actual_model']=='unmapped-model-v1'
+                assert row['reservation_exceeded']
+                # This database is dedicated to isolated synthetic tests.
+                await connection.execute(text('UPDATE budget_periods SET admission_blocked=false WHERE id IN (:g,:t)'),
+                                         {'g':row['global_period_id'],'t':row['team_period_id']})
+
+
 @pytest.mark.timeout(25)
 async def test_paid_smoke_harness_with_synthetic_provider_transport(monkeypatch, capsys):
     if not os.getenv("RUN_REAL_CATALOG_TESTS"):
@@ -124,16 +153,16 @@ async def test_paid_smoke_harness_with_synthetic_provider_transport(monkeypatch,
             stream = payload.get("stream") or ":streamGenerateContent" in request.url.path
             if is_anthropic:
                 if not stream:
-                    return httpx.Response(200, json={"id":"synthetic", "model":"claude-resolved",
+                    return httpx.Response(200, json={"id":"synthetic", "model":"claude-haiku-5-5",
                         "content":[{"type":"text","text":"ok"}], "stop_reason":"end_turn",
                         "usage":{"input_tokens":3,"output_tokens":2}})
                 events = [
-                    {"type":"message_start","message":{"model":"claude-resolved","usage":{"input_tokens":3}}},
+                    {"type":"message_start","message":{"model":"claude-haiku-5-5","usage":{"input_tokens":3}}},
                     {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}},
                     {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}},
                     {"type":"message_stop"}]
             else:
-                event = {"modelVersion":"gemini-resolved","candidates":[{"content":{"parts":[{"text":"ok"}]},
+                event = {"modelVersion":"gemini-2.5-flash-lite","candidates":[{"content":{"parts":[{"text":"ok"}]},
                          "finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,
                          "candidatesTokenCount":2,"totalTokenCount":5}}
                 if not stream:
@@ -148,6 +177,6 @@ async def test_paid_smoke_harness_with_synthetic_provider_transport(monkeypatch,
     monkeypatch.setattr(smoke, "BoundedProviders", SyntheticProviders)
     assert await smoke.run() == 0
     output = capsys.readouterr().out
-    assert "actual model=claude-resolved" in output
-    assert "actual model=gemini-resolved" in output
+    assert "actual model=claude-haiku-5-5" in output
+    assert "actual model=gemini-2.5-flash-lite" in output
     assert output.count(": passed;") == 6

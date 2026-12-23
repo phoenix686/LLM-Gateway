@@ -251,7 +251,7 @@ async def test_interrupted_stream_never_falls_back_or_finishes(monkeypatch):
         calls.append(request.url.host)
         frames = [
             {"type":"message_start","message":{"model":"resolved-anthropic-v1","usage":{"input_tokens":3}}},
-            {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"first"}},
+            {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"first " + "x"*1100}},
         ]
         data = "".join("data: "+json.dumps(frame)+"\n\n" for frame in frames)
         data += "data: malformed-synthetic\n\n"

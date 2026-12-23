@@ -87,7 +87,7 @@ async def mark_possibly_sent(connection, attempt_id: UUID):
 
 async def settle_attempt(connection, attempt_id: UUID, *, actual_tokens: int, actual_inr: Decimal,
                          actual_model: str | None = None, reported_usage: dict | None = None,
-                         source: str = "provider_reported"):
+                         source: str = "provider_reported", settlement_price: dict | None = None):
     if (actual_tokens < 0 or not actual_inr.is_finite() or actual_inr < 0
             or actual_inr.as_tuple().exponent < -9):
         raise ValueError("Actual usage must be nonnegative and precise to 9 decimals")
@@ -105,7 +105,8 @@ async def settle_attempt(connection, attempt_id: UUID, *, actual_tokens: int, ac
     if attempt["status"] == "SETTLED":
         if (attempt["actual_tokens"] != actual_tokens or attempt["actual_inr"] != actual_inr
                 or (actual_model is not None and attempt["actual_model"] != actual_model)
-                or (reported_usage is not None and attempt["reported_usage"] != reported_usage)):
+                or (reported_usage is not None and attempt["reported_usage"] != reported_usage)
+                or (settlement_price is not None and attempt["settlement_price"] != settlement_price)):
             raise InvalidAttempt("Settlement conflicts with recorded usage")
         recorded_source = (await connection.execute(text(
             "SELECT source FROM usage_ledger WHERE attempt_id=:id"), {"id":attempt_id})).scalar_one()
@@ -132,10 +133,12 @@ async def settle_attempt(connection, attempt_id: UUID, *, actual_tokens: int, ac
     await connection.execute(text("""
         UPDATE usage_attempts SET status='SETTLED',actual_tokens=:tokens,actual_inr=:amount,
         actual_model=COALESCE(:model,actual_model),reported_usage=COALESCE(CAST(:usage AS JSON),reported_usage),
+        settlement_price=COALESCE(CAST(:settlement_price AS JSON),settlement_price),
         reservation_exceeded=reservation_exceeded OR :exceeded,updated_at=now()
         WHERE id=:id
         """), {"id": attempt_id, "tokens": actual_tokens, "amount": actual_inr,
                "model": actual_model, "usage": json.dumps(reported_usage) if reported_usage is not None else None,
+               "settlement_price":json.dumps(settlement_price) if settlement_price is not None else None,
                "exceeded": exceeded})
     return True
 

@@ -1,7 +1,7 @@
 """Translate native SSE into incremental OpenAI deltas."""
 import json
 from uuid import uuid4
-from .translation import anthropic_usage_details
+from .translation import anthropic_usage_details, validate_provider_model, validate_provider_id
 
 
 async def events(response):
@@ -25,14 +25,14 @@ async def anthropic_events(response):
         if kind == 'message_start':
             message = event['message']
             usage.update(message['usage'])
-            if not isinstance(message.get('model'), str) or not message['model']:
-                raise ValueError('provider model missing')
+            validate_provider_model(message.get('model'))
             yield {'role':'assistant','_provider_model':message['model']}, None, None
         elif kind == 'content_block_start':
             block = event['content_block']
             if block['type'] in ('thinking', 'redacted_thinking'):
                 raise ValueError('unsupported signed conversation state')
             if block['type'] == 'tool_use':
+                validate_provider_id(block['id'])
                 index = len(indices)
                 indices[event['index']] = index
                 yield {'tool_calls':[{'index':index,'id':block['id'],'type':'function','function':{'name':block['name'],'arguments':json.dumps(block['input']) if block['input'] else ''}}]}, None, None
@@ -73,6 +73,7 @@ async def gemini_events(response):
     async for event in events(response):
         version = event.get('modelVersion')
         if version:
+            validate_provider_model(version)
             if actual_model and actual_model != version:
                 raise ValueError('provider model changed during stream')
             if not actual_model:

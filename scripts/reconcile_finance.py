@@ -45,7 +45,8 @@ async def main(args):
         if args.command=="list":
             async with engine.connect() as connection:
                 rows=(await connection.execute(text("""
-                    SELECT id,status,created_at,actual_model,reserved_tokens,reserved_inr,reservation_exceeded
+                    SELECT id,team_id,request_id,ordinal,status,created_at,actual_model,
+                           reserved_tokens,reserved_inr,reservation_exceeded
                     FROM usage_attempts WHERE status IN ('UNKNOWN','POSSIBLY_SENT')
                        OR reservation_exceeded=true
                     ORDER BY created_at LIMIT 100

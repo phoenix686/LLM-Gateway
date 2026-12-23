@@ -4,7 +4,23 @@ No network calls happen here. These helpers are deliberately isolated so that
 provider protocol translation can be tested without credentials.
 """
 import json
+import re
 from typing import Any
+from .privacy import PATTERNS
+
+
+def validate_provider_model(value):
+    if (not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', value)
+            or any(pattern.search(value) for entity, pattern in PATTERNS if entity in ('SECRET','EMAIL'))):
+        raise ValueError('invalid provider model')
+    return value
+
+
+def validate_provider_id(value):
+    if (not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9._:=/-]{1,256}', value)
+            or any(pattern.search(value) for entity, pattern in PATTERNS if entity in ('SECRET','EMAIL'))):
+        raise ValueError('invalid provider identifier')
+    return value
 
 
 def anthropic_usage_details(usage):
@@ -70,8 +86,10 @@ def anthropic_request(request: dict[str, Any], model: str) -> dict[str, Any]:
 def anthropic_response(response: dict[str, Any]) -> dict[str, Any]:
     if any(block.get('type') in ('thinking', 'redacted_thinking') for block in response['content']):
         raise ValueError('unsupported signed conversation state')
+    validate_provider_model(response.get('model'))
+    validate_provider_id(response.get('id'))
     text = ''.join(block['text'] for block in response['content'] if block['type'] == 'text')
-    calls = [{'id': block['id'], 'type': 'function', 'function': {'name': block['name'],
+    calls = [{'id': validate_provider_id(block['id']), 'type': 'function', 'function': {'name': block['name'],
               'arguments': json.dumps(block['input'], separators=(',', ':'))}}
              for block in response['content'] if block['type'] == 'tool_use']
     message = {'role': 'assistant', 'content': text or None}
@@ -150,14 +168,15 @@ def gemini_response(response: dict[str, Any], model: str) -> dict[str, Any]:
     if calls:
         message['tool_calls'] = calls
     usage = response['usageMetadata']
-    if not isinstance(response.get('modelVersion'), str) or not response['modelVersion']:
-        raise ValueError('provider model missing')
+    validate_provider_model(response.get('modelVersion'))
     normalized_usage = {'prompt_tokens': usage['promptTokenCount'],
                         'completion_tokens': usage['totalTokenCount'] - usage['promptTokenCount'],
                         'total_tokens': usage['totalTokenCount']}
     if usage.get('cachedContentTokenCount'):
         normalized_usage['prompt_tokens_details'] = {'cached_tokens': usage['cachedContentTokenCount']}
-    return {'id': response.get('responseId', 'chatcmpl-' + uuid.uuid4().hex), 'object': 'chat.completion',
+    completion_id = response.get('responseId') or 'chatcmpl-' + uuid.uuid4().hex
+    validate_provider_id(completion_id)
+    return {'id': completion_id, 'object': 'chat.completion',
             'model': response['modelVersion'],
             'choices': [{'index': 0, 'message': message, 'finish_reason': 'tool_calls' if calls else ('length' if finish == 'MAX_TOKENS' else 'stop')}],
             'usage': normalized_usage}

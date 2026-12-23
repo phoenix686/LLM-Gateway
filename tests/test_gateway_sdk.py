@@ -113,6 +113,10 @@ async def test_streamed_tool_round_trip(monkeypatch,model):
     if not os.getenv('RUN_LOCAL_INFRA_TESTS'):
         pytest.skip('local infrastructure required')
     monkeypatch.setenv('ENABLE_EVAL_HOOKS','true')
+    if model == 'test-gemini':
+        from uuid import UUID
+        import apps.gateway.streaming as streaming
+        monkeypatch.setattr(streaming,'uuid4',lambda: UUID('abcdef12-3456-4abc-8def-123456789012'))
     def handler(request):
         data=json.loads(request.content)
         if 'tool_result' in json.dumps(data) or 'functionResponse' in json.dumps(data):

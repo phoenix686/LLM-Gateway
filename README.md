@@ -13,8 +13,8 @@ The local Day 1 gateway is verified with two real providers. Every public/live a
 | M1 | OpenAI-compatible gateway | Local and real-provider verified | Authenticated text, SSE, tool calls/results, evaluator hooks and team primary selection; public acceptance pending. |
 | M2 | Routing and resilience | Locally verified; review pending | Policy ranking, bounded retry/fallback, Redis breakers and request-local chaos exercise the application boundary. An approved six-call loopback smoke verified both actual provider identifiers and both real chaos directions, including streaming. |
 | M3 | Budgets and rate limits | Local synthetic verification | PostgreSQL reservations and settlement, cached-token categories, recovery, per-key RPM and shared concurrency leases are exercised locally; missing or unpriceable usage requires operator reconciliation. |
-| M4 | Semantic cache | Planned | Embeddings, similarity threshold, TTL and safe cache eligibility pending. |
-| M5 | Guardrails | Partial foundation | Request validation and safe error responses exist; required PII detection, blocked topics and schema repair pending. |
+| M4 | Semantic cache | Locally tested; review pending | Tenant/policy/model-scoped pgvector cache, local embeddings, TTL and deny-first FAQ eligibility; future evaluation and shadow worker bypass remains unverified. |
+| M5 | Guardrails | Locally tested; review pending | Local Presidio and deterministic recognizers, blocked topics, stream sanitization and one bounded schema repair; broad privacy guarantees and public deployment are not claimed. |
 | M6 | Prompt registry and evaluation | Planned | Immutable versions, datasets, experiments and promotion pending. |
 | M7 | Observability | Partial foundation | Request correlation and provider headers exist; durable asynchronous traces and dashboards pending. |
 | M8 | Refund agent | Planned | Mock orders, gateway-only tool loop and traceable confirmation pending. |
@@ -87,3 +87,18 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for implementation boundaries and trade-o
 The gateway dispatch path uses versioned prices and exchange rates, team routing policies, bounded retries and fallback, Redis admission and PostgreSQL reservations. The test suite exercises these together against deterministic upstream servers. Windows: 96 passed with an isolated real-price test catalog and a synthetic rehearsal of the smoke harness. Linux: fresh migration to 0010 and 90 passed, 6 optional real-price catalog cases skipped. Separately, on 22 December 2026 the owner-approved loopback smoke sent six bounded synthetic-prompt generation calls to real Anthropic and Gemini, verifying explicit routing and forced fallback in both directions, including streams, and six settled ledger entries. Provider-reported usage gives an estimated $0.0000143 at the configured list prices; actual invoices were not checked.
 
 Catalog setup requires explicit dated price and INR exchange-rate snapshots; `python -m scripts.configure_catalog --help` describes the local operator workflow. Known cache-read and cache-write categories settle at their pinned rates; missing or unpriceable usage is retained for reconciliation rather than assumed free. Existing price versions are immutable: install a new price version to add cache rates. `python -m scripts.reconcile_finance --help` describes the local audited recovery workflow. Neither script makes provider calls. Further runs of `scripts.milestone2_real_smoke` require fresh authorization and its opt-in environment flag.
+
+## Milestone 3 development
+
+Install the pinned dependencies in `requirements.lock`; the local English Presidio language model is included in that lock. Run `python -m scripts.provision_embedding` to obtain the pinned public MiniLM model and verify its weights, then set `LOCAL_EMBEDDING_PATH` to that directory. Embedding inference runs locally on CPU. Cache policies default to disabled and currently recognize a narrow set of public refund-policy FAQ questions with explicit `temperature: 0`. Models that do not accept that setting are therefore not cache eligible. A missing embedding model safely bypasses the cache; a missing privacy scanner fails closed. The regular real-provider path remains gated pending privacy review. See [ARCHITECTURE.md](ARCHITECTURE.md) for streaming, validation and privacy limitations.
+
+For local operator use, `python -m scripts.configure_cache --team <team-uuid> --enabled true` previews a new policy version. Add `--apply` to create it; `--threshold` and `--ttl` configure similarity and expiry. `python -m scripts.cache_metrics` shows aggregate counters. These scripts use local infrastructure credentials supplied through the process environment; they are not public administration APIs.
+
+For example, after installing the pinned dependencies in the project virtual environment:
+
+```powershell
+.venv/Scripts/python -m scripts.provision_embedding
+$env:LOCAL_EMBEDDING_PATH = (Resolve-Path '.codex-deps/models/all-MiniLM-L6-v2').Path
+```
+
+The model directory is not bundled into the container image; mount it read-only and set `LOCAL_EMBEDDING_PATH` inside the container if cache use is required.

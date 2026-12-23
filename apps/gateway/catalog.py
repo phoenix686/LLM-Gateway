@@ -1,6 +1,6 @@
 """Load a pinned routing decision from the team's database configuration."""
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 
 from sqlalchemy import text
@@ -52,7 +52,8 @@ def conservative_input_tokens(body: dict) -> int:
 
 
 async def resolve_routing(connection, *, team_id, requested_model: str, request: RoutingRequest,
-                          configured_models: set[str], configured_providers: set[str], synthetic: bool = False) -> RoutingDecision:
+                          configured_models: set[str], configured_providers: set[str], synthetic: bool = False,
+                          as_of=None) -> RoutingDecision:
     policy = (await connection.execute(text("""
         SELECT version,strategy,allowed_models,fallback_enabled,quality_task,quality_prompt_version_id
         FROM policies WHERE team_id=:team ORDER BY version DESC LIMIT 1
@@ -64,11 +65,11 @@ async def resolve_routing(connection, *, team_id, requested_model: str, request:
         raise CatalogUnavailable("Team policy has no valid allowlist")
     fx = (await connection.execute(text("""
         SELECT id,version,inr_per_usd,source FROM fx_rates
-        WHERE effective_at <= now()
+        WHERE effective_at <= COALESCE(CAST(:as_of AS timestamptz),now())
           AND ((:synthetic = true AND source = 'synthetic-test-only')
                OR (:synthetic = false AND source <> 'synthetic-test-only'))
         ORDER BY effective_at DESC,version DESC LIMIT 1
-        """), {"synthetic": synthetic})).mappings().one_or_none()
+        """), {"synthetic": synthetic, "as_of":as_of})).mappings().one_or_none()
     if not fx:
         raise CatalogUnavailable("FX configuration is unavailable")
     rows = (await connection.execute(text("""
@@ -80,7 +81,7 @@ async def resolve_routing(connection, *, team_id, requested_model: str, request:
         LEFT JOIN LATERAL (
             SELECT id,version,source,input_usd_per_million,output_usd_per_million,input_token_ceiling,
                    cache_read_usd_per_million,cache_write_5m_usd_per_million,cache_write_1h_usd_per_million
-            FROM model_prices WHERE model_id=m.id AND effective_at <= now()
+            FROM model_prices WHERE model_id=m.id AND effective_at <= COALESCE(CAST(:as_of AS timestamptz),now())
               AND input_token_ceiling IS NOT NULL AND input_token_ceiling >= :input_tokens
               AND ((:synthetic = true AND source = 'synthetic-test-only')
                    OR (:synthetic = false AND source <> 'synthetic-test-only'))
@@ -91,7 +92,7 @@ async def resolve_routing(connection, *, team_id, requested_model: str, request:
             WHERE team_id=:team AND task=:task AND prompt_version_id=:prompt AND model_id=m.id
             ORDER BY approved_at DESC,id DESC LIMIT 1
         ) approved ON TRUE
-        """), {"synthetic": synthetic, "input_tokens": request.input_tokens, "team": team_id,
+    """), {"synthetic": synthetic, "input_tokens": request.input_tokens, "team": team_id, "as_of":as_of,
                "task": policy["quality_task"], "prompt": policy["quality_prompt_version_id"]})).mappings().all()
     known = {row["id"] for row in rows}
     if requested_model in known and requested_model not in allowed:
@@ -151,6 +152,41 @@ async def resolve_routing(connection, *, team_id, requested_model: str, request:
     return RoutingDecision(tuple(lookup[model.model_id] for model in ranked), policy["strategy"],
                            policy["fallback_enabled"], policy["version"], str(fx["id"]),
                            fx["version"], fx["inr_per_usd"], fx["source"])
+
+
+async def load_price_tiers(connection, *, model_ids, as_of, synthetic):
+    """Snapshot the latest applicable version of every tier before network I/O."""
+    rows = (await connection.execute(text("""
+        SELECT DISTINCT ON (model_id,input_token_ceiling)
+               model_id,id,version,source,input_token_ceiling,input_usd_per_million,output_usd_per_million,
+               cache_read_usd_per_million,cache_write_5m_usd_per_million,cache_write_1h_usd_per_million
+        FROM model_prices WHERE model_id=ANY(:models) AND input_token_ceiling IS NOT NULL
+          AND effective_at<=:as_of
+          AND ((:synthetic=true AND source='synthetic-test-only')
+               OR (:synthetic=false AND source<>'synthetic-test-only'))
+        ORDER BY model_id,input_token_ceiling,effective_at DESC,version DESC
+    """), {"models":list(model_ids),"as_of":as_of,"synthetic":synthetic})).mappings().all()
+    result = {model:[] for model in model_ids}
+    for row in rows:
+        result[row['model_id']].append(dict(row))
+    return {model:tuple(tiers) for model,tiers in result.items()}
+
+
+def price_for_tokens(tiers, input_tokens):
+    return next((tier for tier in tiers if tier['input_token_ceiling'] >= input_tokens), None)
+
+
+def selected_for_tokens(selected, tiers, input_tokens):
+    tier = price_for_tokens(tiers, input_tokens)
+    if tier is None:
+        return None
+    candidate = replace(selected.candidate, input_usd_per_million=tier['input_usd_per_million'],
+                        output_usd_per_million=tier['output_usd_per_million'])
+    return replace(selected, candidate=candidate, price_id=str(tier['id']),price_version=tier['version'],
+                   price_source=tier['source'],price_input_ceiling=tier['input_token_ceiling'],
+                   cache_read_rate=tier['cache_read_usd_per_million'],
+                   cache_write_5m_rate=tier['cache_write_5m_usd_per_million'],
+                   cache_write_1h_rate=tier['cache_write_1h_usd_per_million'])
 async def bootstrap_test_catalog(connection, providers: dict):
     """Seed deterministic prices only for explicitly named synthetic test models."""
     from datetime import datetime, timezone

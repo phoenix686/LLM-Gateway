@@ -11,6 +11,7 @@ from sqlalchemy import text
 from apps.gateway.main import create_app
 from apps.gateway.trace_publisher import TracePublisher
 from apps.trace_worker.worker import ensure_group, parse_event, project_batch, project_message, prune_traces, serve, trim_acknowledged
+from packages.common.session_correlation import derive_session_ref
 
 pytestmark = pytest.mark.asyncio
 
@@ -20,6 +21,12 @@ async def test_invalid_trace_uuid_and_deep_json_fail_safely():
              'http_status': 401, 'provider': None, 'cache_kind': None, 'fallback_count': None,
              'latency_ms': 1.0, 'started_at': '2026-01-01T00:00:00+00:00',
              'finished_at': '2026-01-01T00:00:00+00:00'}
+    with pytest.raises(ValueError):
+        parse_event(json.dumps(event))
+    event['event_id'] = str(uuid4())
+    event['session_ref'] = 'a' * 64
+    assert parse_event(json.dumps(event))['session_ref'] == event['session_ref']
+    event['session_ref'] = 'not-a-reference'
     with pytest.raises(ValueError):
         parse_event(json.dumps(event))
     with pytest.raises(ValueError):
@@ -154,33 +161,49 @@ async def test_gateway_trace_is_safe_and_projection_idempotent(monkeypatch):
             key = (await client.post('/api/eval/team', json={})).json()['api_key']
             samples = ['synthetic.test@example.invalid', '+91 98765 43210', '1234 5678 9012', 'ABCDE1234F']
             responses = []
-            for secret in samples:
-                response = await client.post('/v1/chat/completions', headers={'Authorization': 'Bearer ' + key},
+            for index, secret in enumerate(samples):
+                headers = {'Authorization': 'Bearer ' + key}
+                if index == 0:
+                    headers['X-Tomato-Session-ID'] = 'refund-session-1'
+                response = await client.post('/v1/chat/completions', headers=headers,
                     json={'model': 'auto', 'messages': [{'role': 'user', 'content': secret}], 'max_tokens': 30})
                 assert response.status_code == 200
                 responses.append(response)
+            invalid_session = await client.post('/v1/chat/completions',
+                headers={'Authorization': 'Bearer ' + key, 'X-Tomato-Session-ID': '1234-5678-9012'},
+                json={'model': 'auto', 'messages': [{'role': 'user', 'content': 'hello'}], 'max_tokens': 30})
+            assert invalid_session.status_code == 400
             denied = await client.post('/v1/chat/completions', headers={'Authorization': 'Bearer invalid'},
                 json={'model': 'auto', 'messages': [{'role': 'user', 'content': samples[0]}]})
             assert denied.status_code == 401
         await app.state.trace_publisher.queue.join()
         batches = await app.state.redis.xreadgroup(group, 'test-worker', {stream: '>'}, count=10)
         messages = batches[0][1]
-        assert len(messages) == 5
+        assert len(messages) == 6
         assert all(secret.encode() not in repr(messages).encode() for secret in samples)
+        assert b'1234-5678-9012' not in repr(messages).encode()
         assert key.encode() not in repr(messages).encode()
         for identifier, fields in messages:
             await project_message(app.state.redis, app.state.engine, stream, group, identifier, fields)
             await project_message(app.state.redis, app.state.engine, stream, group, identifier, fields)
+        session_ref = None
         async with app.state.engine.connect() as conn:
             for response in responses:
                 rows = (await conn.execute(text('SELECT * FROM request_traces WHERE request_id=:id'),
                                            {'id': UUID(response.headers['x-request-id'])})).mappings().all()
                 assert len(rows) == 1 and rows[0]['http_status'] == 200 and rows[0]['team_id']
                 assert rows[0]['privacy_detected'] is True
+                if response is responses[0]:
+                    session_ref = derive_session_ref(rows[0]['team_id'], 'refund-session-1')
+                assert rows[0]['session_ref'] == (session_ref if response is responses[0] else None)
                 assert all(secret not in repr(rows) for secret in samples)
+            invalid_rows = (await conn.execute(text('SELECT session_ref,http_status FROM request_traces WHERE request_id=:id'),
+                {'id': UUID(invalid_session.headers['x-request-id'])})).mappings().all()
+            assert len(invalid_rows) == 1 and invalid_rows[0]['session_ref'] is None and invalid_rows[0]['http_status'] == 400
             denied_rows = (await conn.execute(text('SELECT team_id FROM request_traces WHERE request_id=:id'),
                                        {'id': UUID(denied.headers['x-request-id'])})).all()
             assert len(denied_rows) == 1 and denied_rows[0][0] is None
+        assert responses[0].headers['x-tomato-session-ref'] == session_ref
         bad_id = await app.state.redis.xadd(stream, {'event': json.dumps({'body': samples[0]})})
         received = await app.state.redis.xreadgroup(group, 'test-worker', {stream: '>'}, count=1)
         assert received[0][1][0][0] == bad_id

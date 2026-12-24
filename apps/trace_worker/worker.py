@@ -14,19 +14,23 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 from packages.common.privacy import sensitive_identifier
+from packages.common.session_correlation import valid_session_ref
 
 FIELDS = {'event_id', 'request_id', 'team_id', 'http_status', 'provider', 'cache_kind',
           'fallback_count', 'latency_ms', 'started_at', 'finished_at'}
 OPTIONAL_FIELDS = {'outcome', 'ttft_ms', 'requested_model', 'prompt_version', 'privacy_detected',
-                   'upstream_http_wait_ms', 'residual_elapsed_ms', 'guardrail', 'spans', 'cache_eligible'}
+                   'upstream_http_wait_ms', 'residual_elapsed_ms', 'guardrail', 'spans', 'cache_eligible',
+                   'session_ref'}
 SPAN_STAGES = {'authentication', 'rate_limit', 'prompt', 'privacy_input', 'routing_admission',
                'cache_eligibility', 'embedding', 'cache_lookup', 'budget_reserve',
                'stream_prefetch', 'provider_attempt', 'settlement', 'privacy_output'}
 INSERT_TRACE = text('''INSERT INTO request_traces
     (event_id,request_id,team_id,http_status,provider,cache_kind,fallback_count,latency_ms,started_at,finished_at,
-     outcome,ttft_ms,requested_model,prompt_version,privacy_detected,upstream_http_wait_ms,residual_elapsed_ms,guardrail,cache_eligible)
+     outcome,ttft_ms,requested_model,prompt_version,privacy_detected,upstream_http_wait_ms,residual_elapsed_ms,guardrail,
+     cache_eligible,session_ref)
     VALUES (:event_id,:request_id,:team_id,:http_status,:provider,:cache_kind,:fallback_count,:latency_ms,:started_at,:finished_at,
-     :outcome,:ttft_ms,:requested_model,:prompt_version,:privacy_detected,:upstream_http_wait_ms,:residual_elapsed_ms,:guardrail,:cache_eligible)
+     :outcome,:ttft_ms,:requested_model,:prompt_version,:privacy_detected,:upstream_http_wait_ms,:residual_elapsed_ms,:guardrail,
+     :cache_eligible,:session_ref)
     ON CONFLICT DO NOTHING''')
 INSERT_SPAN = text('''INSERT INTO trace_spans(event_id,ordinal,stage,start_offset_ms,duration_ms)
     VALUES (:event_id,:ordinal,:stage,:start_offset_ms,:duration_ms) ON CONFLICT DO NOTHING''')
@@ -74,6 +78,8 @@ def parse_event(raw):
         if event['privacy_detected'] is not None and type(event['privacy_detected']) is not bool:
             raise ValueError()
         if event['cache_eligible'] is not None and type(event['cache_eligible']) is not bool:
+            raise ValueError()
+        if event['session_ref'] is not None and not valid_session_ref(event['session_ref']):
             raise ValueError()
         if event['guardrail'] not in (None, 'blocked_topic', 'privacy_unavailable'):
             raise ValueError()

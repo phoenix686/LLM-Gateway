@@ -2,6 +2,7 @@
 import os
 import json
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 import httpx
@@ -10,6 +11,7 @@ from sqlalchemy import text
 
 from apps.control.auth import password_hash, verify_password
 from apps.control.main import create_app
+from apps.gateway.budgets import mark_possibly_sent, reserve_attempt, settle_attempt
 
 pytestmark = pytest.mark.asyncio
 
@@ -152,9 +154,12 @@ async def test_trace_metrics_are_scoped_and_use_recorded_events():
     if not os.getenv('RUN_LOCAL_INFRA_TESTS'):
         pytest.skip('isolated PostgreSQL and Redis required')
     app = create_app()
-    team, other, admin = uuid4(), uuid4(), uuid4()
+    team, other, admin, global_admin = uuid4(), uuid4(), uuid4(), uuid4()
     login, password = 'test-' + admin.hex, 'synthetic-password-long-enough'
+    global_login = 'metrics-' + global_admin.hex
     now = datetime.now(timezone.utc)
+    session_request_ids = [uuid4(), uuid4()]
+    global_period, team_period = uuid4(), uuid4()
     async with app.router.lifespan_context(app):
         async with app.state.engine.begin() as conn:
             for identifier in (team, other):
@@ -162,15 +167,36 @@ async def test_trace_metrics_are_scoped_and_use_recorded_events():
             await conn.execute(text('''INSERT INTO control_admins(id,login,password_hash,role,team_id)
                 VALUES (:id,:login,:hash,'viewer',:team)'''),
                 {'id': admin, 'login': login, 'hash': password_hash(password), 'team': team})
-            for latency, outcome in ((10, 'success'), (30, 'stream_error')):
+            await conn.execute(text('''INSERT INTO control_admins(id,login,password_hash,role,team_id)
+                VALUES (:id,:login,:hash,'admin',NULL)'''),
+                {'id': global_admin, 'login': global_login, 'hash': password_hash(password)})
+            session_ref = 'a' * 64
+            for request_id, (latency, outcome) in zip(session_request_ids, ((10, 'success'), (30, 'stream_error'))):
                 await conn.execute(text('''INSERT INTO request_traces(event_id,request_id,team_id,http_status,
-                    cache_kind,cache_eligible,latency_ms,ttft_ms,outcome,started_at,finished_at) VALUES (:event,:request,:team,200,
-                    :cache,true,:latency,:latency,:outcome,:now,:now)'''),
-                    {'event': uuid4(), 'request': uuid4(), 'team': team, 'outcome': outcome,
-                     'cache': 'exact' if latency == 10 else 'miss', 'latency': latency, 'now': now})
+                    cache_kind,cache_eligible,latency_ms,ttft_ms,outcome,session_ref,started_at,finished_at) VALUES (:event,:request,:team,200,
+                    :cache,true,:latency,:latency,:outcome,:session_ref,:now,:now)'''),
+                    {'event': uuid4(), 'request': request_id, 'team': team, 'outcome': outcome,
+                     'cache': 'exact' if latency == 10 else 'miss', 'latency': latency,
+                     'session_ref': session_ref, 'now': now})
             await conn.execute(text('''INSERT INTO request_traces(event_id,request_id,team_id,http_status,
                 cache_kind,latency_ms,started_at,finished_at) VALUES (:event,:request,:team,200,'exact',20,:now,:now)'''),
                 {'event': uuid4(), 'request': uuid4(), 'team': team, 'now': now})
+            for period_id, owner in ((global_period, None), (team_period, team)):
+                await conn.execute(text('''INSERT INTO budget_periods
+                    (id,team_id,period_start,period_end,limit_tokens,limit_inr)
+                    VALUES (:id,:team,:start,:end,100,1)'''),
+                    {'id': period_id, 'team': owner, 'start': now - timedelta(hours=1),
+                     'end': now + timedelta(days=1)})
+        async with app.state.engine.begin() as conn:
+            settled_attempt = uuid4()
+            await reserve_attempt(conn, attempt_id=settled_attempt, team_id=team,
+                global_period_id=global_period, team_period_id=team_period, tokens=10,
+                amount_inr=Decimal('0.2'), price_snapshot={}, request_id=session_request_ids[0], ordinal=1)
+            await mark_possibly_sent(conn, settled_attempt)
+            await settle_attempt(conn, settled_attempt, actual_tokens=2, actual_inr=Decimal('0.123'))
+            await reserve_attempt(conn, attempt_id=uuid4(), team_id=team,
+                global_period_id=global_period, team_period_id=team_period, tokens=10,
+                amount_inr=Decimal('0.2'), price_snapshot={}, request_id=session_request_ids[1], ordinal=1)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://control') as client:
             session = await client.post('/api/auth/login', json={'login': login, 'password': password})
             headers = {'Authorization': 'Bearer ' + session.json()['access_token']}
@@ -187,6 +213,32 @@ async def test_trace_metrics_are_scoped_and_use_recorded_events():
             assert response.json()['p95_ms'] == 29
             assert response.json()['ttft_p50_ms'] == 20
             assert response.json()['ttft_p95_ms'] == 29
+            assert Decimal(response.json()['spend_inr']) == Decimal('0.123')
             assert len((await client.get('/api/admin/traces', headers=headers, params=params)).json()['items']) == 3
+            session_traces = await client.get('/api/admin/traces', headers=headers,
+                params={**params, 'session_ref': session_ref})
+            assert session_traces.status_code == 200
+            assert len(session_traces.json()['items']) == 2
+            summary = await client.get('/api/admin/sessions/' + session_ref, headers=headers,
+                                       params={'team_id': str(team)})
+            assert summary.status_code == 200
+            assert summary.json()['requests'] == 2
+            assert summary.json()['successful_requests'] == 1
+            assert summary.json()['errors'] == 1
+            assert summary.json()['attempts'] == 2
+            assert summary.json()['unsettled_attempts'] == 1
+            assert Decimal(summary.json()['settled_cost_inr']) == Decimal('0.123')
+            assert (await client.get('/api/admin/sessions/' + session_ref, headers=headers,
+                                     params={'team_id': str(other)})).status_code == 403
+            assert (await client.get('/metrics', headers=headers)).status_code == 403
+            admin_session = await client.post('/api/auth/login',
+                json={'login': global_login, 'password': password})
+            metrics_response = await client.get('/metrics', headers={
+                'Authorization': 'Bearer ' + admin_session.json()['access_token']})
+            assert metrics_response.status_code == 200
+            assert metrics_response.headers['content-type'].startswith('text/plain; version=0.0.4')
+            assert 'tomato_request_traces_retained' in metrics_response.text
+            assert 'tomato_usage_ledger_settled_inr' in metrics_response.text
+            assert str(team) not in metrics_response.text
             params['team_id'] = str(other)
             assert (await client.get('/api/admin/metrics', headers=headers, params=params)).status_code == 403

@@ -36,6 +36,7 @@ from .semantic_cache import EMBEDDING_VERSION, LocalEmbedder, lookup as cache_lo
 from .cache_flow import candidate as cache_candidate, check_hit_budget, count as cache_count
 from packages.common.cpu_pool import BoundedCpuPool
 from packages.common.prompts import PromptNotFound, render_version, resolve as resolve_prompt
+from packages.common.session_correlation import derive_session_ref
 from packages.common.timing import trace_stage, upstream_timing
 from .trace_publisher import TracePublisher
 
@@ -75,6 +76,9 @@ class RequestIdMiddleware:
                 prompt_version = scope['state'].get('prompt_version')
                 if prompt_version is not None:
                     message['headers'].append((b'x-tomato-prompt-version', str(prompt_version).encode('ascii')))
+                session_ref = scope['state'].get('trace_session_ref')
+                if session_ref is not None:
+                    message['headers'].append((b'x-tomato-session-ref', session_ref.encode('ascii')))
             await send(message)
 
         completed = False
@@ -107,6 +111,7 @@ class RequestIdMiddleware:
                         'privacy_detected': scope['state'].get('trace_privacy_detected'),
                         'guardrail': scope['state'].get('trace_guardrail'),
                         'cache_eligible': scope['state'].get('trace_cache_eligible'),
+                        'session_ref': scope['state'].get('trace_session_ref'),
                         'spans': timing['spans'],
                         'started_at': started_at.isoformat(), 'finished_at': datetime.now(timezone.utc).isoformat()})
             upstream_timing.reset(timing_token)
@@ -386,6 +391,12 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
             pass
         with trace_stage('rate_limit'):
             await enforce_rate(app,key_id=identity['key_id'],rpm=identity['rpm'],namespace=app.state.namespace)
+        session_id = request.headers.get('X-Tomato-Session-ID')
+        if session_id is not None:
+            try:
+                request.state.trace_session_ref = derive_session_ref(identity['team_id'], session_id)
+            except ValueError:
+                return error(400, 'invalid_request_error', 'Invalid session identifier')
         chaos=None
         if app.state.hooks and request.headers.get('X-Tomato-Chaos'):
             header=request.headers['X-Tomato-Chaos']

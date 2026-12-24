@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 import redis.asyncio as redis
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -24,6 +24,7 @@ from apps.control.evaluations import EvaluationNotFound, create_dataset, create_
 from packages.common.cpu_pool import BoundedCpuPool
 from packages.common.privacy import PrivacyScanner, PrivacyUnavailable, sensitive_identifier
 from packages.common.prompts import PromptNotFound, create_template, create_version, promote
+from packages.common.session_correlation import valid_session_ref
 
 
 class Strict(BaseModel):
@@ -641,19 +642,26 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
 
     @app.get('/api/admin/traces')
     async def traces(team_id: UUID, start: datetime, end: datetime, limit: int = 50, offset: int = 0,
+                     session_ref: str | None = None,
                      actor=Depends(current_actor)):
         require_team(actor, team_id)
         validate_window(start, end)
         if not 1 <= limit <= 200 or offset < 0:
             raise HTTPException(400, 'Invalid pagination')
+        if session_ref is not None and not valid_session_ref(session_ref):
+            raise HTTPException(400, 'Invalid session reference')
+        session_filter = ' AND session_ref=:session_ref' if session_ref is not None else ''
+        params = {'team': team_id, 'start': start, 'end': end, 'limit': limit, 'offset': offset}
+        if session_ref is not None:
+            params['session_ref'] = session_ref
         async with app.state.engine.connect() as conn:
             rows = (await conn.execute(text('''SELECT request_id,http_status,provider,cache_kind,
                 fallback_count,latency_ms,ttft_ms,upstream_http_wait_ms,residual_elapsed_ms,
                 outcome,requested_model,prompt_version,privacy_detected,guardrail,cache_eligible,
-                started_at,finished_at FROM request_traces
-                WHERE team_id=:team AND started_at>=:start AND started_at<:end
+                session_ref,started_at,finished_at FROM request_traces
+                WHERE team_id=:team AND started_at>=:start AND started_at<:end''' + session_filter + '''
                 ORDER BY started_at DESC,request_id LIMIT :limit OFFSET :offset'''),
-                {'team': team_id, 'start': start, 'end': end, 'limit': limit, 'offset': offset})).mappings().all()
+                params)).mappings().all()
         return {'items': [dict(row) for row in rows]}
 
     @app.get('/api/admin/traces/{request_id}')
@@ -663,7 +671,7 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
             row = (await conn.execute(text('''SELECT request_id,http_status,provider,cache_kind,
                 fallback_count,latency_ms,ttft_ms,upstream_http_wait_ms,residual_elapsed_ms,
                 outcome,requested_model,prompt_version,privacy_detected,guardrail,cache_eligible,
-                started_at,finished_at FROM request_traces
+                session_ref,started_at,finished_at FROM request_traces
                 WHERE team_id=:team AND request_id=:id'''),
                 {'team': team_id, 'id': request_id})).mappings().one_or_none()
             if row is None:
@@ -684,6 +692,30 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
                 {'team': team_id, 'id': request_id})).mappings().all()
         return {**dict(row), 'attempts': [dict(attempt) for attempt in attempts],
                 'spans': [dict(span) for span in spans]}
+
+    @app.get('/api/admin/sessions/{session_ref}')
+    async def session_summary(session_ref: str, team_id: UUID, actor=Depends(current_actor)):
+        require_team(actor, team_id)
+        if not valid_session_ref(session_ref):
+            raise HTTPException(400, 'Invalid session reference')
+        async with app.state.engine.connect() as conn:
+            row = (await conn.execute(text('''SELECT
+                count(DISTINCT t.request_id) AS requests,
+                count(DISTINCT t.request_id) FILTER (
+                    WHERE t.http_status<400 AND t.outcome='success') AS successful_requests,
+                count(DISTINCT t.request_id) FILTER (
+                    WHERE t.http_status>=400 OR t.outcome IN ('http_error','stream_error','cancelled')) AS errors,
+                count(DISTINCT a.id) AS attempts,
+                count(DISTINCT a.id) FILTER (WHERE l.id IS NULL) AS unsettled_attempts,
+                COALESCE(sum(l.charge_inr),0)::text AS settled_cost_inr
+                FROM request_traces t
+                LEFT JOIN usage_attempts a ON a.team_id=t.team_id AND a.request_id=t.request_id
+                LEFT JOIN usage_ledger l ON l.attempt_id=a.id
+                WHERE t.team_id=:team AND t.session_ref=:session_ref'''),
+                {'team': team_id, 'session_ref': session_ref})).mappings().one()
+        if row['requests'] == 0:
+            raise HTTPException(404, 'Session not found')
+        return {'session_ref': session_ref, **dict(row)}
 
     @app.get('/api/admin/metrics')
     async def metrics(team_id: UUID, start: datetime, end: datetime, actor=Depends(current_actor)):
@@ -768,6 +800,47 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
                             else item.get(b'name', item.get('name')),
                             'pending': item.get(b'pending', item.get('pending', 0)),
                             'lag': item.get(b'lag', item.get('lag'))} for item in groups]}
+
+    @app.get('/metrics')
+    async def prometheus_metrics(actor=Depends(current_actor)):
+        if actor['role'] != 'admin' or actor['team_id'] is not None:
+            raise HTTPException(403, 'Access denied')
+        async with app.state.engine.connect() as conn:
+            traces = (await conn.execute(text('''SELECT count(*) AS requests,
+                count(*) FILTER (WHERE http_status>=400 OR outcome IN ('stream_error','cancelled')) AS errors
+                FROM request_traces'''))).mappings().one()
+            spend = await conn.execute(text('SELECT COALESCE(sum(charge_inr),0) FROM usage_ledger'))
+            unsettled = (await conn.execute(text('''SELECT count(*) FROM usage_attempts
+                WHERE status IN ('PREPARED','POSSIBLY_SENT','UNKNOWN')'''))).scalar_one()
+        try:
+            async with asyncio.timeout(3):
+                trace_queue = await app.state.redis.xlen('tomato:trace:stream')
+                trace_dlq = await app.state.redis.xlen('tomato:trace:stream:dlq')
+        except (TimeoutError, redis.RedisError):
+            raise HTTPException(503, 'Metrics unavailable') from None
+        settled_inr = format(spend.scalar_one(), 'f')
+        body = '\n'.join((
+            '# HELP tomato_request_traces_retained Number of retained request traces.',
+            '# TYPE tomato_request_traces_retained gauge',
+            f'tomato_request_traces_retained {traces["requests"]}',
+            '# HELP tomato_request_trace_errors_retained Number of retained traces with errors.',
+            '# TYPE tomato_request_trace_errors_retained gauge',
+            f'tomato_request_trace_errors_retained {traces["errors"]}',
+            '# HELP tomato_usage_ledger_settled_inr Total settled usage charge in INR.',
+            '# TYPE tomato_usage_ledger_settled_inr gauge',
+            f'tomato_usage_ledger_settled_inr {settled_inr}',
+            '# HELP tomato_usage_attempts_unsettled Number of attempts pending settlement or review.',
+            '# TYPE tomato_usage_attempts_unsettled gauge',
+            f'tomato_usage_attempts_unsettled {unsettled}',
+            '# HELP tomato_trace_stream_length Current trace stream length.',
+            '# TYPE tomato_trace_stream_length gauge',
+            f'tomato_trace_stream_length {trace_queue}',
+            '# HELP tomato_trace_dlq_length Current trace dead-letter stream length.',
+            '# TYPE tomato_trace_dlq_length gauge',
+            f'tomato_trace_dlq_length {trace_dlq}',
+            '',
+        ))
+        return Response(body, media_type='text/plain; version=0.0.4; charset=utf-8')
 
     @app.post('/api/admin/eval/datasets')
     async def add_dataset(body: DatasetCreate, actor=Depends(current_actor)):

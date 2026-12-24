@@ -2,6 +2,7 @@
 import httpx
 import pytest
 import os
+from decimal import Decimal
 from uuid import uuid4
 from sqlalchemy import text
 
@@ -10,6 +11,26 @@ from apps.gateway.keys import issue_key, key_digest
 from apps.gateway.main import create_app
 
 pytestmark = pytest.mark.asyncio
+
+
+async def test_harness_checks_team_and_global_budget_caps_separately():
+    team = uuid4()
+    limits = [{'team_id': None, 'limit_inr': Decimal('4')},
+              {'team_id': team, 'limit_inr': Decimal('4.5')}]
+    harness.verify_budget_period_caps(limits, team, Decimal('5'), Decimal('4'))
+    harness.verify_budget_period_caps([], team, Decimal('5'), Decimal('4'))
+
+    with pytest.raises(ValueError, match='approved cap'):
+        harness.verify_budget_period_caps(
+            [{'team_id': None, 'limit_inr': Decimal('4.1')},
+             {'team_id': team, 'limit_inr': Decimal('4.5')}],
+            team, Decimal('5'), Decimal('4'))
+
+    with pytest.raises(ValueError, match='approved cap'):
+        harness.verify_budget_period_caps(
+            [{'team_id': None, 'limit_inr': Decimal('4')},
+             {'team_id': team, 'limit_inr': Decimal('5.1')}],
+            team, Decimal('5'), Decimal('4'))
 
 
 async def test_real_evaluation_harness_is_disabled_without_opt_in(monkeypatch, capsys):

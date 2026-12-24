@@ -173,13 +173,15 @@ async def test_trace_metrics_are_scoped_and_use_recorded_events():
             session_ref = 'a' * 64
             for request_id, (latency, outcome) in zip(session_request_ids, ((10, 'success'), (30, 'stream_error'))):
                 await conn.execute(text('''INSERT INTO request_traces(event_id,request_id,team_id,http_status,
-                    cache_kind,cache_eligible,latency_ms,ttft_ms,outcome,session_ref,started_at,finished_at) VALUES (:event,:request,:team,200,
-                    :cache,true,:latency,:latency,:outcome,:session_ref,:now,:now)'''),
+                    provider,cache_kind,cache_eligible,latency_ms,ttft_ms,outcome,session_ref,started_at,finished_at) VALUES (:event,:request,:team,200,
+                    :provider,:cache,true,:latency,:latency,:outcome,:session_ref,:now,:now)'''),
                     {'event': uuid4(), 'request': request_id, 'team': team, 'outcome': outcome,
+                     'provider': 'anthropic' if latency == 10 else 'gemini',
                      'cache': 'exact' if latency == 10 else 'miss', 'latency': latency,
                      'session_ref': session_ref, 'now': now})
             await conn.execute(text('''INSERT INTO request_traces(event_id,request_id,team_id,http_status,
-                cache_kind,latency_ms,started_at,finished_at) VALUES (:event,:request,:team,200,'exact',20,:now,:now)'''),
+                cache_kind,guardrail,latency_ms,started_at,finished_at)
+                VALUES (:event,:request,:team,429,'exact','blocked_topic',20,:now,:now)'''),
                 {'event': uuid4(), 'request': uuid4(), 'team': team, 'now': now})
             for period_id, owner in ((global_period, None), (team_period, team)):
                 await conn.execute(text('''INSERT INTO budget_periods
@@ -205,8 +207,9 @@ async def test_trace_metrics_are_scoped_and_use_recorded_events():
             response = await client.get('/api/admin/metrics', headers=headers, params=params)
             assert response.status_code == 200
             assert response.json()['requests'] == 3
-            assert response.json()['errors'] == 1
-            assert response.json()['error_rate'] == pytest.approx(1 / 3)
+            assert response.json()['errors'] == 2
+            assert response.json()['error_rate'] == pytest.approx(2 / 3)
+            assert response.json()['guardrail_rate'] == pytest.approx(1 / 3)
             assert response.json()['cache_eligible'] == 2 and response.json()['cache_hit_rate_eligible'] == 0.5
             assert response.json()['cache_hits'] == 2 and response.json()['cache_eligibility_unknown'] == 1
             assert response.json()['p50_ms'] == 20
@@ -214,11 +217,35 @@ async def test_trace_metrics_are_scoped_and_use_recorded_events():
             assert response.json()['ttft_p50_ms'] == 20
             assert response.json()['ttft_p95_ms'] == 29
             assert Decimal(response.json()['spend_inr']) == Decimal('0.123')
+            empty_metrics = await client.get('/api/admin/metrics', headers=headers, params={
+                'team_id': str(team), 'start': (now + timedelta(hours=2)).isoformat(),
+                'end': (now + timedelta(hours=3)).isoformat()})
+            assert empty_metrics.status_code == 200 and empty_metrics.json()['guardrail_rate'] is None
             assert len((await client.get('/api/admin/traces', headers=headers, params=params)).json()['items']) == 3
             session_traces = await client.get('/api/admin/traces', headers=headers,
                 params={**params, 'session_ref': session_ref})
             assert session_traces.status_code == 200
             assert len(session_traces.json()['items']) == 2
+            filtered = await client.get('/api/admin/traces', headers=headers, params={
+                **params, 'session_ref': session_ref, 'status': 200, 'provider': 'gemini', 'cache': 'miss'})
+            assert filtered.status_code == 200
+            assert [item['request_id'] for item in filtered.json()['items']] == [str(session_request_ids[1])]
+            filtered = await client.get('/api/admin/traces', headers=headers,
+                                        params={**params, 'status': 429, 'cache': 'exact'})
+            assert filtered.status_code == 200 and len(filtered.json()['items']) == 1
+            assert filtered.json()['items'][0]['http_status'] == 429
+            filtered = await client.get('/api/admin/traces', headers=headers,
+                                        params={**params, 'provider': 'anthropic', 'cache': 'miss'})
+            assert filtered.status_code == 200 and filtered.json()['items'] == []
+            for name, invalid in (('status', 99), ('provider', 'unknown'), ('cache', 'invalid')):
+                assert (await client.get('/api/admin/traces', headers=headers,
+                                         params={**params, name: invalid})).status_code == 400
+            first_page = await client.get('/api/admin/traces', headers=headers,
+                                          params={**params, 'cache': 'exact', 'limit': 1})
+            second_page = await client.get('/api/admin/traces', headers=headers,
+                                           params={**params, 'cache': 'exact', 'limit': 1, 'offset': 1})
+            assert len(first_page.json()['items']) == len(second_page.json()['items']) == 1
+            assert first_page.json()['items'][0]['request_id'] != second_page.json()['items'][0]['request_id']
             summary = await client.get('/api/admin/sessions/' + session_ref, headers=headers,
                                        params={'team_id': str(team)})
             assert summary.status_code == 200
@@ -230,6 +257,8 @@ async def test_trace_metrics_are_scoped_and_use_recorded_events():
             assert Decimal(summary.json()['settled_cost_inr']) == Decimal('0.123')
             assert (await client.get('/api/admin/sessions/' + session_ref, headers=headers,
                                      params={'team_id': str(other)})).status_code == 403
+            assert (await client.get('/api/admin/traces', headers=headers,
+                params={**params, 'team_id': str(other), 'provider': 'gemini'})).status_code == 403
             assert (await client.get('/metrics', headers=headers)).status_code == 403
             admin_session = await client.post('/api/auth/login',
                 json={'login': global_login, 'password': password})

@@ -78,7 +78,25 @@ class BoundedEvaluationTransport(httpx.AsyncBaseTransport):
         await self.generation.aclose()
 
 
-async def verify_run(engine, team, run_id, cap):
+def verify_budget_period_caps(periods, team, team_cap, global_cap):
+    global_periods = [row for row in periods if row['team_id'] is None]
+    team_periods = [row for row in periods if row['team_id'] == team]
+    if (any(row['limit_inr'] > global_cap for row in global_periods)
+            or any(row['limit_inr'] > team_cap for row in team_periods)):
+        raise ValueError('Active budget periods exceed the approved cap')
+
+
+async def stop_failed_run(engine, team, run_id):
+    async with engine.begin() as conn:
+        await conn.execute(text('''UPDATE eval_runs SET status='PARTIAL',finished_at=now()
+            WHERE id=:run AND team_id=:team AND status='RUNNING'
+              AND EXISTS (SELECT 1 FROM eval_results WHERE run_id=:run
+                          AND (status IN ('FAILED','INTERRUPTED') OR usage_source='unknown'))
+              AND NOT EXISTS (SELECT 1 FROM eval_results WHERE run_id=:run AND status='RUNNING')'''),
+            {'run': run_id, 'team': team})
+
+
+async def verify_run(engine, team, run_id, cap, global_cap):
     """Reject any run that is not exactly the reviewed synthetic fixture matrix."""
     fixture = json.loads(Path('fixtures/refund_evaluation.json').read_text(encoding='utf-8'))
     prompts = json.loads(Path('fixtures/refund_prompt_versions.json').read_text(encoding='utf-8'))
@@ -113,11 +131,10 @@ async def verify_run(engine, team, run_id, cap):
                 or len({row['version_id'] for row in rows}) != 2
                 or {row['content'] for row in rows} != set(prompts['versions'])):
             raise ValueError('Run does not contain the required 2-by-2 matrix')
-        periods = (await conn.execute(text('''SELECT limit_inr FROM budget_periods
+        periods = (await conn.execute(text('''SELECT team_id,limit_inr FROM budget_periods
             WHERE (team_id IS NULL OR team_id=:team) AND period_start<=now() AND period_end>now()'''),
-            {'team': team})).scalars().all()
-        if any(limit > cap for limit in periods):
-            raise ValueError('Existing active budget exceeds the approved cap')
+            {'team': team})).mappings().all()
+        verify_budget_period_caps(periods, team, cap, global_cap)
 
 
 async def main():
@@ -144,7 +161,7 @@ async def main():
     listener = None
     try:
         team = await authenticate_worker(engine, eval_key)
-        await verify_run(engine, team, run_id, cap)
+        await verify_run(engine, team, run_id, cap, global_cap)
         transport = BoundedEvaluationTransport(anthropic_key, gemini_key)
         os.environ['ENABLE_EVAL_HOOKS'] = 'false'
         app = create_app(upstream_transport=transport, synthetic_models={'anthropic': ANTHROPIC, 'gemini': GEMINI})
@@ -159,6 +176,7 @@ async def main():
                     if server_task.done():
                         raise RuntimeError('Local gateway startup failed')
                     await asyncio.sleep(0.05)
+            stopped = False
             async with httpx.AsyncClient(base_url=f'http://127.0.0.1:{port}/v1/', timeout=35) as client:
                 for _ in range(120):
                     if not await run_one(engine, client, eval_key, team, run_id=run_id):
@@ -168,7 +186,9 @@ async def main():
                             AND (status IN ('FAILED','INTERRUPTED') OR usage_source='unknown')'''),
                             {'run': run_id})).scalar_one()
                     if failures:
+                        await stop_failed_run(engine, team, run_id)
                         print('Evaluation stopped after an error or uncertain usage')
+                        stopped = True
                         break
             async with engine.connect() as conn:
                 summary = (await conn.execute(text('''SELECT model_id,count(*) AS attempted,
@@ -181,6 +201,8 @@ async def main():
                               'reported_input_estimates': transport.input_estimates,
                               'results': [{**dict(row), 'known_cost': str(row['known_cost']) if row['known_cost'] is not None else None}
                                           for row in summary]}))
+            if stopped:
+                raise RuntimeError('Evaluation stopped after an error or uncertain usage')
         finally:
             server.should_exit = True
             await asyncio.wait_for(server_task, timeout=10)

@@ -209,6 +209,11 @@ async def test_pinned_matrix_runs_through_gateway_and_interruption_is_not_replay
                     with pytest.raises(DBAPIError):
                         await conn.execute(text("UPDATE eval_results SET status='PENDING' WHERE id=:id"), {'id': claimed['id']})
                     await savepoint.rollback()
+            from scripts.milestone4_real_eval import stop_failed_run
+            await stop_failed_run(app.state.engine, team, second_run)
+            async with app.state.engine.connect() as conn:
+                assert (await conn.execute(text('SELECT status FROM eval_runs WHERE id=:id'), {'id': second_run})).scalar_one() == 'PARTIAL'
+            assert await claim_case(app.state.engine, team, second_run) is None
             assert len(calls) == 4
             username, password = 'eval-admin-' + uuid4().hex, 'synthetic-password-long-enough'
             async with app.state.engine.begin() as conn:
@@ -296,9 +301,9 @@ async def test_thirty_case_matrix_records_all_results_and_failures(monkeypatch):
                           'model_ids': ['test-anthropic', 'test-gemini']})
                 assert response.status_code == 202 and response.json()['total_cases'] == 120
                 run = UUID(response.json()['run_id'])
-        await harness.verify_run(app.state.engine, team, run, Decimal('1000'))
+        await harness.verify_run(app.state.engine, team, run, Decimal('1000'), Decimal('1000'))
         with pytest.raises(ValueError):
-            await harness.verify_run(app.state.engine, team, run, Decimal('0.01'))
+            await harness.verify_run(app.state.engine, team, run, Decimal('0.01'), Decimal('0.01'))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test/v1/') as client:
             for _ in range(120):
                 assert await run_one(app.state.engine, client, service, team, run_id=run)

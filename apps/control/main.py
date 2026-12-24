@@ -642,7 +642,8 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
 
     @app.get('/api/admin/traces')
     async def traces(team_id: UUID, start: datetime, end: datetime, limit: int = 50, offset: int = 0,
-                     session_ref: str | None = None,
+                     session_ref: str | None = None, status: int | None = None,
+                     provider: str | None = None, cache: str | None = None,
                      actor=Depends(current_actor)):
         require_team(actor, team_id)
         validate_window(start, end)
@@ -650,16 +651,27 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
             raise HTTPException(400, 'Invalid pagination')
         if session_ref is not None and not valid_session_ref(session_ref):
             raise HTTPException(400, 'Invalid session reference')
-        session_filter = ' AND session_ref=:session_ref' if session_ref is not None else ''
+        if status is not None and not 100 <= status <= 599:
+            raise HTTPException(400, 'Invalid HTTP status')
+        if provider is not None and provider not in ('anthropic', 'gemini'):
+            raise HTTPException(400, 'Invalid provider')
+        if cache is not None and cache not in ('miss', 'exact', 'semantic', 'bypass'):
+            raise HTTPException(400, 'Invalid cache kind')
+        filters = ''
         params = {'team': team_id, 'start': start, 'end': end, 'limit': limit, 'offset': offset}
-        if session_ref is not None:
-            params['session_ref'] = session_ref
+        for name, column, value in (('session_ref', 'session_ref', session_ref),
+                                    ('status', 'http_status', status),
+                                    ('provider', 'provider', provider),
+                                    ('cache', 'cache_kind', cache)):
+            if value is not None:
+                filters += f' AND {column}=:{name}'
+                params[name] = value
         async with app.state.engine.connect() as conn:
             rows = (await conn.execute(text('''SELECT request_id,http_status,provider,cache_kind,
                 fallback_count,latency_ms,ttft_ms,upstream_http_wait_ms,residual_elapsed_ms,
                 outcome,requested_model,prompt_version,privacy_detected,guardrail,cache_eligible,
                 session_ref,started_at,finished_at FROM request_traces
-                WHERE team_id=:team AND started_at>=:start AND started_at<:end''' + session_filter + '''
+                WHERE team_id=:team AND started_at>=:start AND started_at<:end''' + filters + '''
                 ORDER BY started_at DESC,request_id LIMIT :limit OFFSET :offset'''),
                 params)).mappings().all()
         return {'items': [dict(row) for row in rows]}
@@ -748,6 +760,8 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
         total = summary['requests']
         summary['error_rate'] = summary['errors'] / total if total else None
         summary['fallback_rate'] = summary['fallbacks'] / total if total else None
+        summary['guardrail_rate'] = ((summary['blocked_topics'] + summary['privacy_unavailable']) / total
+                                     if total else None)
         summary['cache_hit_rate_eligible'] = (summary['eligible_cache_hits'] / summary['cache_eligible']
                                                if summary['cache_eligible'] else None)
         return {**summary, 'spend_inr': str(spend), 'spend_time_basis': 'attempt_created_at',

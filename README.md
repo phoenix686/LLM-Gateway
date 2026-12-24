@@ -18,7 +18,7 @@ The local Day 1 gateway is verified with two real providers. Every public/live a
 | M6 | Prompt registry and evaluation | Local implementation in progress | Scoped prompt versions and promotion, synthetic datasets, evaluation runs and score approval have local tests; real-provider evaluations and final acceptance remain pending. |
 | M7 | Observability | Local implementation in progress | Metadata-only Redis trace projection and initial tenant-scoped metrics exist; full timing, failure coverage and deployment verification remain pending. |
 | M8 | Refund agent | Planned | Mock orders, gateway-only tool loop and traceable confirmation pending. |
-| E1 | Engineering | In progress | Reproducible local setup, migrations, Windows/Linux test suite and CI configuration present; hosted CI, deployment and public verification pending. |
+| E1 | Engineering | In progress | The clone reports hosted Linux CI passed on commit `9d07b4d`; deployment and public verification remain pending. |
 | G1 | Admin UI | Planned | Control plane and UI pending. |
 | G2 | Load testing | Planned | No concurrency or latency benchmark results claimed. |
 | G3 | Shadow traffic | Optional / planned | Sampled comparison traffic pending. |

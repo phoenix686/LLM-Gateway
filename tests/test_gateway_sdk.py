@@ -1,5 +1,7 @@
 import json
 import os
+import time
+from types import SimpleNamespace
 import httpx
 import pytest
 from openai import AsyncOpenAI
@@ -108,6 +110,23 @@ async def test_disabled_hooks_and_invalid_requests(monkeypatch):
             assert response.status_code==400
             assert response.json()['error']['code']=='invalid_request_error'
             assert not calls
+
+
+async def test_evaluator_team_issuance_limit(monkeypatch):
+    if not os.getenv('RUN_LOCAL_INFRA_TESTS'):
+        pytest.skip('local PostgreSQL and Redis required')
+    import apps.gateway.main as main
+    monkeypatch.setenv('ENABLE_EVAL_HOOKS', 'true')
+    monkeypatch.setenv('TEST_TEAM_CREATION_RPM', '1')
+    monkeypatch.setattr(main, 'time', SimpleNamespace(time=lambda: 123456780, monotonic=time.monotonic))
+    app = create_app(upstream_transport=httpx.MockTransport(upstream),
+                     synthetic_models={'anthropic': 'test-anthropic'})
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            assert (await client.post('/api/eval/team')).status_code == 200
+            response = await client.post('/api/eval/team')
+            assert response.status_code == 429
+            assert response.json()['error']['code'] == 'rate_limit_exceeded'
 
 
 async def test_authenticated_invalid_request_counts_toward_key_rate(monkeypatch):

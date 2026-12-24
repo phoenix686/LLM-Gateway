@@ -46,7 +46,9 @@ async def check_hit_budget(context):
                                              {"id":period_id})).mappings().one()
             if row["admission_blocked"]:
                 raise ReconciliationRequired()
-            if row["spent_tokens"] + row["reserved_tokens"] >= row["limit_tokens"]:
+            token_limit = min(row["limit_tokens"], context.global_token_limit) if period_id == global_id else row["limit_tokens"]
+            money_limit = min(row["limit_inr"], context.global_limit) if period_id == global_id else row["limit_inr"]
+            if row["spent_tokens"] + row["reserved_tokens"] >= token_limit:
                 raise AdmissionRejected(429,"token_budget_exceeded","Token budget exceeded")
-            if row["spent_inr"] + row["reserved_inr"] >= row["limit_inr"]:
+            if row["spent_inr"] + row["reserved_inr"] >= money_limit:
                 raise AdmissionRejected(429,"budget_exceeded","Team budget exceeded")

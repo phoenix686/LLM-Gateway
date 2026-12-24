@@ -279,7 +279,9 @@ async def reserve(context, selected):
                               global_period_id=global_period, team_period_id=team_period,
                               tokens=context.request.input_tokens + context.request.output_tokens,
                               amount_inr=charge, price_snapshot=snapshot,
-                              request_id=context.request_id, ordinal=context.attempt_ordinal)
+                              request_id=context.request_id, ordinal=context.attempt_ordinal,
+                              global_limit_inr=context.global_limit,
+                              global_token_limit=context.global_token_limit)
         # Commit "possibly sent" before network I/O. Crashes can over-reserve, never silently refund.
         await mark_possibly_sent(connection, attempt_id)
     return attempt_id

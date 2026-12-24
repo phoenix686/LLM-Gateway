@@ -401,7 +401,13 @@ async def test_cache_hit_tenant_isolation_and_rpm(monkeypatch):
             assert len(calls)==2
 
 
-async def test_streamed_cache_hit_uses_fresh_id_and_zero_usage(monkeypatch):
+@pytest.mark.parametrize(('setting', 'error_code'), [
+    ('GLOBAL_BUDGET_INR', 'budget_exceeded'),
+    ('GLOBAL_TOKEN_BUDGET', 'token_budget_exceeded'),
+])
+async def test_streamed_cache_hit_uses_fresh_id_and_zero_usage(monkeypatch, setting, error_code):
+    monkeypatch.setenv('GLOBAL_BUDGET_INR', '500')
+    monkeypatch.setenv('GLOBAL_TOKEN_BUDGET', '100000000')
     calls=[]
     events=[{'type':'message_start','message':{'model':'test-anthropic','usage':{'input_tokens':3}}},
             {'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':'Synthetic answer.'}},
@@ -439,6 +445,10 @@ async def test_streamed_cache_hit_uses_fresh_id_and_zero_usage(monkeypatch):
             first_chunks,second_chunks=chunks(first),chunks(second)
             assert first_chunks[0]['id'] != second_chunks[0]['id']
             assert second_chunks[-1]['usage']['total_tokens']==0
+            assert calls==[1]
+            monkeypatch.setenv(setting, '0')
+            rejected=await send()
+            assert rejected.status_code==429 and rejected.json()['error']['code']==error_code
             assert calls==[1]
 
 

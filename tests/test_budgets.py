@@ -192,7 +192,8 @@ async def test_operator_reconciliation_and_discrepancy_review():
             await transaction.rollback()
     await engine.dispose()
 
-async def test_global_budget_is_atomic_across_distinct_teams():
+@pytest.mark.parametrize("limiting_cap", ["stored", "configured_money", "configured_tokens"])
+async def test_global_budget_is_atomic_across_distinct_teams(limiting_cap):
     if not os.getenv("RUN_LOCAL_INFRA_TESTS"):
         pytest.skip("isolated local PostgreSQL required")
     engine=create_async_engine(os.environ["DATABASE_URL"],pool_size=5)
@@ -207,14 +208,18 @@ async def test_global_budget_is_atomic_across_distinct_teams():
             for period,owner in [(global_period,None),*zip(periods,teams)]:
                 await connection.execute(text("""
                     INSERT INTO budget_periods(id,team_id,period_start,period_end,limit_tokens,limit_inr)
-                    VALUES (:id,:owner,:start,:end,100,1)
-                """),{"id":period,"owner":owner,"start":start,"end":start+timedelta(days=1)})
+                    VALUES (:id,:owner,:start,:end,:tokens,:money)
+                """),{"id":period,"owner":owner,"start":start,"end":start+timedelta(days=1),
+                       "tokens": 200 if owner is None and limiting_cap != "stored" else 100,
+                       "money": 2 if owner is None and limiting_cap != "stored" else 1})
         async def reserve_for(index):
             try:
                 async with engine.begin() as connection:
                     await reserve_attempt(connection,attempt_id=uuid4(),team_id=teams[index],
                         global_period_id=global_period,team_period_id=periods[index],
-                        tokens=60,amount_inr=Decimal("0.6"),price_snapshot={})
+                        tokens=60,amount_inr=Decimal("0.6"),price_snapshot={},
+                        global_limit_inr=Decimal("1") if limiting_cap == "configured_money" else None,
+                        global_token_limit=100 if limiting_cap == "configured_tokens" else None)
                 return True
             except BudgetExceeded:
                 return False

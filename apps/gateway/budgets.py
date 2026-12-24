@@ -29,12 +29,17 @@ class ReconciliationRequired(Exception):
 async def reserve_attempt(connection, *, attempt_id: UUID, team_id: UUID,
                           global_period_id: UUID, team_period_id: UUID,
                           tokens: int, amount_inr: Decimal, price_snapshot: dict,
-                          request_id: UUID | None = None, ordinal: int | None = None):
+                          request_id: UUID | None = None, ordinal: int | None = None,
+                          global_limit_inr: Decimal | None = None,
+                          global_token_limit: int | None = None):
     if (tokens < 0 or not amount_inr.is_finite() or amount_inr < 0
             or amount_inr.as_tuple().exponent < -9):
         raise ValueError("Reservation must be nonnegative and precise to 9 decimals")
     if (request_id is None) != (ordinal is None) or (ordinal is not None and ordinal < 1):
         raise ValueError("Request and positive ordinal must be provided together")
+    if ((global_limit_inr is not None and (not global_limit_inr.is_finite() or global_limit_inr < 0))
+            or (global_token_limit is not None and global_token_limit < 0)):
+        raise ValueError("Global budget limits must be nonnegative")
     if global_period_id == team_period_id:
         raise InvalidAttempt("Global and team budget periods must differ")
     # Global then team order is shared by every transaction.
@@ -54,13 +59,20 @@ async def reserve_attempt(connection, *, attempt_id: UUID, team_id: UUID,
     if not global_period["period_start"] <= now < global_period["period_end"]:
         raise InvalidAttempt("Budget period is not active")
     for row in periods:
+        token_limit = row["limit_tokens"]
+        money_limit = row["limit_inr"]
+        if row["id"] == global_period_id:
+            if global_token_limit is not None:
+                token_limit = min(token_limit, global_token_limit)
+            if global_limit_inr is not None:
+                money_limit = min(money_limit, global_limit_inr)
         if row["admission_blocked"]:
             raise ReconciliationRequired("Budget period requires reconciliation")
-        if (row["limit_tokens"] == 0
-                or row["spent_tokens"] + row["reserved_tokens"] + tokens > row["limit_tokens"]):
+        if (token_limit == 0
+                or row["spent_tokens"] + row["reserved_tokens"] + tokens > token_limit):
             raise BudgetExceeded("token_budget_exceeded")
-        if (row["limit_inr"] == 0
-                or row["spent_inr"] + row["reserved_inr"] + amount_inr > row["limit_inr"]):
+        if (money_limit == 0
+                or row["spent_inr"] + row["reserved_inr"] + amount_inr > money_limit):
             raise BudgetExceeded("budget_exceeded")
     await connection.execute(text("""
         INSERT INTO usage_attempts

@@ -2,6 +2,8 @@
 import asyncio
 import json
 import os
+from datetime import datetime, timezone
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -9,6 +11,7 @@ from sqlalchemy import text
 
 from apps.gateway.keys import key_digest
 from apps.gateway.main import create_app
+from apps.gateway.pricing import ensure_periods
 
 pytestmark = pytest.mark.asyncio
 MESSAGES = [{"role": "user", "content": "synthetic"}]
@@ -145,6 +148,63 @@ async def test_zero_budget_and_per_key_rpm(monkeypatch):
             other = await issue(client, rpm=2)
             assert (await send(client, other)).status_code == 200
             assert len(calls) == 3
+
+
+async def test_global_budget_blocks_evaluator_teams_before_upstream(monkeypatch):
+    calls = []
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(200, json=anthropic_reply())
+    app = fixtures(monkeypatch, handler)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            keys = [await issue(client, budget_inr=100) for _ in range(2)]
+            async with app.state.engine.begin() as conn:
+                team = (await conn.execute(text("SELECT team_id FROM team_keys WHERE digest=:digest"),
+                                           {"digest": key_digest(keys[0])})).scalar_one()
+                period, _ = await ensure_periods(conn, team_id=team, global_limit_inr=Decimal("500"),
+                                                  global_token_limit=100000000, now=datetime.now(timezone.utc))
+                original = (await conn.execute(text(
+                    "SELECT limit_inr FROM budget_periods WHERE id=:id FOR UPDATE"),
+                    {"id": period})).scalar_one()
+                await conn.execute(text("UPDATE budget_periods SET limit_inr=0 WHERE id=:id"), {"id": period})
+            try:
+                for key in keys:
+                    response = await send(client, key)
+                    assert response.status_code == 429
+                    assert response.json()["error"]["code"] == "budget_exceeded"
+                assert calls == []
+            finally:
+                async with app.state.engine.begin() as conn:
+                    await conn.execute(text("UPDATE budget_periods SET limit_inr=:limit WHERE id=:id"),
+                                       {"limit": original, "id": period})
+
+
+@pytest.mark.parametrize(("setting", "error_code"), [
+    ("GLOBAL_BUDGET_INR", "budget_exceeded"),
+    ("GLOBAL_TOKEN_BUDGET", "token_budget_exceeded"),
+])
+async def test_lowered_global_setting_limits_existing_period(monkeypatch, setting, error_code):
+    calls = []
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(200, json=anthropic_reply())
+    monkeypatch.setenv("GLOBAL_BUDGET_INR", "500")
+    monkeypatch.setenv("GLOBAL_TOKEN_BUDGET", "100000000")
+    app = fixtures(monkeypatch, handler)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            keys = [await issue(client, budget_inr=100) for _ in range(2)]
+            assert (await send(client, keys[0])).status_code == 200
+            monkeypatch.setenv(setting, "0")
+            for key in keys:
+                response = await send(client, key)
+                assert response.status_code == 429
+                assert response.json()["error"]["code"] == error_code
+            assert len(calls) == 1
+            monkeypatch.setenv(setting, "500" if setting == "GLOBAL_BUDGET_INR" else "100000000")
+            assert (await send(client, keys[1])).status_code == 200
+            assert len(calls) == 2
 
 
 async def test_team_concurrency_and_cancel_release(monkeypatch):

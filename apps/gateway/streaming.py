@@ -2,11 +2,17 @@
 import json
 from uuid import uuid4
 from .translation import anthropic_usage_details, validate_provider_model, validate_provider_id
+from packages.common.timing import timed_http
 
 
 async def events(response):
     lines = []
-    async for line in response.aiter_lines():
+    iterator = response.aiter_lines()
+    while True:
+        try:
+            line = await timed_http(anext(iterator))
+        except StopAsyncIteration:
+            break
         if line.startswith('data:'):
             lines.append(line[5:].lstrip())
         elif not line and lines:

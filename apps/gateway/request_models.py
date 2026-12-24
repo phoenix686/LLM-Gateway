@@ -1,6 +1,6 @@
 from decimal import Decimal
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator, model_validator
 import json
 from jsonschema import Draft202012Validator, FormatChecker
 from jsonschema.exceptions import SchemaError
@@ -131,6 +131,21 @@ class ResponseFormat(Strict):
     type: Literal['json_schema']
     json_schema: JsonSchemaDefinition
 
+class PromptReference(Strict):
+    name: str = Field(min_length=1, max_length=128, pattern=r'^[A-Za-z0-9][A-Za-z0-9_.-]*$')
+    version: StrictInt | StrictStr = 'production'
+    variables: dict[str, str] = Field(default_factory=dict, max_length=32)
+
+    @field_validator('version')
+    @classmethod
+    def bounded_version(cls, value):
+        if isinstance(value, int):
+            if not 1 <= value <= 2_147_483_647:
+                raise ValueError('Invalid prompt version')
+        elif not 1 <= len(value) <= 64:
+            raise ValueError('Invalid prompt version')
+        return value
+
 class Chat(Strict):
     model: str = Field(min_length=1,max_length=128)
     messages: list[Message] = Field(min_length=1,max_length=100)
@@ -143,6 +158,7 @@ class Chat(Strict):
     stream: bool = False
     stream_options: StreamOptions | None = None
     response_format: ResponseFormat | None = None
+    tomato_prompt: PromptReference | None = None
     n: Literal[1] = 1
 
     @model_validator(mode='after')

@@ -5,7 +5,7 @@ from pydantic import ValidationError
 from apps.gateway.request_models import Chat
 from apps.gateway.semantic_cache import eligible, scope_hash, vector_literal
 from apps.gateway.structured_output import valid_output
-from apps.gateway.privacy import PrivacyScanner, sensitive_identifier
+from packages.common.privacy import PrivacyScanner, sensitive_identifier
 
 
 def chat(**options):

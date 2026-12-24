@@ -53,7 +53,7 @@ async def ensure_periods(connection, *, team_id, global_limit_inr: Decimal,
     if global_limit_inr < 0 or global_token_limit < 0:
         raise ValueError("Global budget limits must be nonnegative")
     team = (await connection.execute(text(
-        "SELECT budget_inr,token_budget FROM teams WHERE id=:id AND enabled=true"
+        "SELECT budget_inr,token_budget FROM teams WHERE id=:id AND enabled=true FOR SHARE"
     ), {"id": team_id})).mappings().one_or_none()
     if team is None:
         raise InvalidAttempt("Team is unavailable")

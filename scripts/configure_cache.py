@@ -18,20 +18,27 @@ async def configure(connection, *, team_id, enabled, threshold, ttl, apply=False
                                     {"id":team_id})).scalar_one_or_none()
     if owner is None:
         raise ValueError("Team unavailable")
-    policy=(await connection.execute(text("SELECT * FROM policies WHERE team_id=:team ORDER BY version DESC LIMIT 1"),
+    policy=(await connection.execute(text("""SELECT * FROM policies WHERE team_id=:team AND id=COALESCE(
+        (SELECT active_policy_id FROM teams WHERE id=:team),
+        (SELECT id FROM policies WHERE team_id=:team ORDER BY version DESC LIMIT 1))"""),
                                      {"team":team_id})).mappings().one_or_none()
     if policy is None:
         raise ValueError("Team policy unavailable")
-    version=policy["version"]+1
+    version=(await connection.execute(text("SELECT COALESCE(MAX(version),0)+1 FROM policies WHERE team_id=:team"),
+                                      {"team":team_id})).scalar_one()
     if apply:
+        policy_id=uuid4()
         await connection.execute(text("""
             INSERT INTO policies(id,team_id,version,primary_model_id,strategy,allowed_models,fallback_enabled,
-                                 quality_task,quality_prompt_version_id,cache_enabled,cache_threshold,cache_ttl_seconds)
+                                 quality_task,quality_prompt_version_id,cache_enabled,cache_threshold,cache_ttl_seconds,
+                                 blocked_topics_snapshot)
             SELECT :id,team_id,:version,primary_model_id,strategy,allowed_models,fallback_enabled,
-                   quality_task,quality_prompt_version_id,:enabled,:threshold,:ttl
+                   quality_task,quality_prompt_version_id,:enabled,:threshold,:ttl,blocked_topics_snapshot
             FROM policies WHERE id=:previous
-        """), {"id":uuid4(),"version":version,"enabled":enabled,"threshold":threshold,
+        """), {"id":policy_id,"version":version,"enabled":enabled,"threshold":threshold,
                "ttl":ttl,"previous":policy["id"]})
+        await connection.execute(text("UPDATE teams SET active_policy_id=:policy WHERE id=:team"),
+                                 {"policy":policy_id,"team":team_id})
     return version
 
 

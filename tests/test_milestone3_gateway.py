@@ -145,6 +145,10 @@ async def test_schema_repairs_once_and_accounts_each_attempt(monkeypatch, second
                     WHERE k.digest=:digest AND a.status='SETTLED'
                 '''),{'digest':key_digest(key)})).scalar_one()
                 assert count==2
+                kinds=(await connection.execute(text('''SELECT a.price_snapshot->>'attempt_kind'
+                    FROM usage_attempts a JOIN team_keys k ON k.team_id=a.team_id
+                    WHERE k.digest=:digest ORDER BY a.ordinal'''), {'digest':key_digest(key)})).scalars().all()
+                assert kinds == ['initial', 'repair']
 
 
 @pytest.mark.parametrize('stream',[False,True])
@@ -184,7 +188,7 @@ async def test_scanner_exception_fails_closed(monkeypatch):
     calls=[]
     class FailingScanner:
         def request(self,*args):
-            from apps.gateway.privacy import PrivacyUnavailable
+            from packages.common.privacy import PrivacyUnavailable
             raise PrivacyUnavailable()
     app=app_for(monkeypatch,lambda request:calls.append(1) or httpx.Response(200,json=reply('ok')))
     async with app.router.lifespan_context(app):
@@ -267,7 +271,7 @@ async def test_stream_fallback_before_any_sanitized_content(monkeypatch):
 
 
 async def test_stream_scanner_failure_does_not_commit_or_retry(monkeypatch):
-    from apps.gateway.privacy import PrivacyUnavailable
+    from packages.common.privacy import PrivacyUnavailable
     class BrokenStreamScanner:
         def request(self, body, topics):
             return body, False
@@ -463,10 +467,19 @@ async def test_policy_change_denies_cached_request_before_lookup(monkeypatch):
             assert (await send()).status_code==200
             assert (await send()).headers['x-tomato-cache']=='exact'
             async with app.state.engine.begin() as connection:
+                policy_id = uuid4()
                 await connection.execute(text('''
-                    UPDATE teams SET blocked_topics=CAST(:topics AS JSON)
+                    INSERT INTO policies(id,team_id,version,primary_model_id,strategy,allowed_models,
+                                         fallback_enabled,cache_enabled,cache_threshold,cache_ttl_seconds,blocked_topics_snapshot)
+                    SELECT :id,p.team_id,3,p.primary_model_id,p.strategy,p.allowed_models,
+                           p.fallback_enabled,p.cache_enabled,p.cache_threshold,p.cache_ttl_seconds,CAST(:topics AS JSON)
+                    FROM policies p JOIN team_keys k ON k.team_id=p.team_id
+                    WHERE k.digest=:digest AND p.version=2
+                '''), {'id':policy_id,'topics':json.dumps(['refund']),'digest':key_digest(key)})
+                await connection.execute(text('''
+                    UPDATE teams SET blocked_topics=CAST(:topics AS JSON),active_policy_id=:policy
                     WHERE id=(SELECT team_id FROM team_keys WHERE digest=:digest)
-                '''),{'topics':json.dumps(['refund']),'digest':key_digest(key)})
+                '''),{'topics':json.dumps(['refund']),'policy':policy_id,'digest':key_digest(key)})
             blocked=await send()
             assert blocked.status_code==403 and blocked.json()['error']['code']=='blocked_topic'
             assert len(calls)==1

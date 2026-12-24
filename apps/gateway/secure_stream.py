@@ -2,7 +2,7 @@
 import json
 import asyncio
 
-from .privacy import PrivacyUnavailable, enforce_topics, string_values, reject_nonfinite, sensitive_identifier
+from packages.common.privacy import PrivacyUnavailable, enforce_topics, string_values, reject_nonfinite, sensitive_identifier
 from .providers import ProviderError
 from .execution import AdmissionRejected, open_stream, _schedule
 from .resilience import retry_delay

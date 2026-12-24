@@ -6,7 +6,7 @@ provider protocol translation can be tested without credentials.
 import json
 import re
 from typing import Any
-from .privacy import PATTERNS
+from packages.common.privacy import PATTERNS
 
 
 def validate_provider_model(value):

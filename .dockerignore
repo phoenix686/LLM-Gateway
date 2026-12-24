@@ -5,6 +5,10 @@
 !alembic.ini
 !apps/
 !apps/**
+!packages/
+!packages/**
+!fixtures/
+!fixtures/**
 !migrations/
 !migrations/**
 !scripts/

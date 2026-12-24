@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import time
+from datetime import datetime, timezone
 from dataclasses import replace
 from uuid import uuid4
 from contextlib import asynccontextmanager, AsyncExitStack
@@ -26,14 +27,17 @@ from .budgets import InvalidAttempt, ReconciliationRequired
 from .execution import AdmissionRejected, admit, complete, finalise_safely, enforce_rate
 from .recovery import recovery_worker
 from .tool_origins import InvalidToolOrigin
-from .privacy import PrivacyScanner, PrivacyUnavailable, TopicBlocked
+from packages.common.privacy import PrivacyScanner, PrivacyUnavailable, TopicBlocked, sensitive_identifier
 from .secure_stream import open_secure_stream
 from .structured_output import with_schema_instruction, valid_output, repair_request, combined_usage
 from .routing import rank_candidates
 from .catalog import conservative_input_tokens, selected_for_tokens
 from .semantic_cache import EMBEDDING_VERSION, LocalEmbedder, lookup as cache_lookup, store as cache_store
 from .cache_flow import candidate as cache_candidate, check_hit_budget, count as cache_count
-from .cpu_pool import BoundedCpuPool
+from packages.common.cpu_pool import BoundedCpuPool
+from packages.common.prompts import PromptNotFound, render_version, resolve as resolve_prompt
+from packages.common.timing import trace_stage, upstream_timing
+from .trace_publisher import TracePublisher
 
 def error(status, code, message):
     return JSONResponse(status_code=status, content={'error':{'message':message,'type':'authentication_error' if status==401 else 'rate_limit_error' if status==429 else 'invalid_request_error' if status<500 else 'server_error','code':code,'param':None}})
@@ -49,15 +53,63 @@ class RequestIdMiddleware:
             return await self.app(scope, receive, send)
         request_id = str(uuid4()).encode("ascii")
         scope.setdefault("state", {})["request_id"] = request_id.decode("ascii")
+        started_at = datetime.now(timezone.utc)
+        started = time.monotonic()
+        timing = {'http_wait_ms': 0.0, 'started': started, 'spans': []}
+        timing_token = upstream_timing.set(timing)
+        outcome = {'status': 500, 'provider': None, 'cache': None, 'fallback': None}
 
         async def with_request_id(message):
             if message["type"] == "http.response.start":
                 headers = [(name, value) for name, value in message.get("headers", [])
                            if name.lower() != b"x-request-id"]
                 message["headers"] = headers + [(b"x-request-id", request_id)]
+                outcome['status'] = message['status']
+                metadata = {name.lower(): value for name, value in headers}
+                provider = metadata.get(b'x-tomato-provider', b'').decode('ascii', 'ignore')
+                cache_kind = metadata.get(b'x-tomato-cache', b'').decode('ascii', 'ignore')
+                fallback = metadata.get(b'x-tomato-fallback-count', b'').decode('ascii', 'ignore')
+                outcome['provider'] = provider if provider in {'anthropic', 'gemini'} else None
+                outcome['cache'] = cache_kind if cache_kind in {'miss', 'exact', 'semantic', 'bypass'} else None
+                outcome['fallback'] = int(fallback) if fallback in {'0', '1', '2'} else None
+                prompt_version = scope['state'].get('prompt_version')
+                if prompt_version is not None:
+                    message['headers'].append((b'x-tomato-prompt-version', str(prompt_version).encode('ascii')))
             await send(message)
 
-        return await self.app(scope, receive, with_request_id)
+        completed = False
+        try:
+            result = await self.app(scope, receive, with_request_id)
+            completed = True
+            return result
+        finally:
+            if scope.get('path') == '/v1/chat/completions':
+                publisher = getattr(scope['app'].state, 'trace_publisher', None)
+                if publisher is not None:
+                    elapsed_ms = (time.monotonic()-started)*1000
+                    http_wait_ms = min(elapsed_ms, max(0.0, timing['http_wait_ms']))
+                    team = scope['state'].get('authenticated_team_id')
+                    if not completed:
+                        outcome_label = 'cancelled'
+                    elif scope['state'].get('trace_stream_failed'):
+                        outcome_label = 'stream_error'
+                    else:
+                        outcome_label = 'http_error' if outcome['status'] >= 400 else 'success'
+                    publisher.submit({'event_id': str(uuid4()), 'request_id': request_id.decode('ascii'),
+                        'team_id': str(team) if team else None, 'http_status': outcome['status'], 'outcome': outcome_label,
+                        'provider': outcome['provider'], 'cache_kind': outcome['cache'],
+                        'fallback_count': outcome['fallback'], 'latency_ms': elapsed_ms,
+                        'upstream_http_wait_ms': http_wait_ms,
+                        'residual_elapsed_ms': max(0.0, elapsed_ms-http_wait_ms),
+                        'ttft_ms': scope['state'].get('trace_ttft_ms'),
+                        'requested_model': scope['state'].get('trace_requested_model'),
+                        'prompt_version': scope['state'].get('prompt_version'),
+                        'privacy_detected': scope['state'].get('trace_privacy_detected'),
+                        'guardrail': scope['state'].get('trace_guardrail'),
+                        'cache_eligible': scope['state'].get('trace_cache_eligible'),
+                        'spans': timing['spans'],
+                        'started_at': started_at.isoformat(), 'finished_at': datetime.now(timezone.utc).isoformat()})
+            upstream_timing.reset(timing_token)
 
 
 class RequestSizeLimit:
@@ -131,6 +183,11 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
             app.state.provider_clients={name:adapter for name,adapter in app.state.providers.values()}
             app.state.synthetic_catalog=bool(configs) and upstream_transport is not None and all(config.model.startswith('test-') for config in configs)
             app.state.namespace=(test_namespace or ('tomato:test:'+uuid4().hex if app.state.synthetic_catalog else 'tomato')) if upstream_transport is not None else 'tomato'
+            app.state.trace_publisher = TracePublisher(cache, app.state.namespace+':trace:stream',
+                capacity=int(os.getenv('TRACE_BUFFER_CAPACITY','2048')),
+                stream_capacity=int(os.getenv('TRACE_STREAM_MAX_ENTRIES','100000')))
+            app.state.trace_publisher.start()
+            stack.push_async_callback(app.state.trace_publisher.close)
             async with engine.begin() as conn:
                 for config in configs:
                     await conn.execute(
@@ -156,6 +213,22 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
     app.add_middleware(RequestSizeLimit)
     app.add_middleware(RequestIdMiddleware)
 
+    async def authenticated_identity(value):
+        if not isinstance(value, str) or not value.startswith('tm_') or len(value) > 128:
+            return None
+        with trace_stage('authentication'):
+            async with app.state.engine.connect() as conn:
+                return (await conn.execute(text("""
+                    SELECT t.id AS team_id,COALESCE(k.rpm_limit,t.rpm) AS rpm,
+                        COALESCE(p.blocked_topics_snapshot,t.blocked_topics) AS blocked_topics,
+                        p.version AS policy_version,k.id AS key_id,k.purpose
+                    FROM teams t JOIN team_keys k ON k.team_id=t.id
+                    LEFT JOIN LATERAL (SELECT version,blocked_topics_snapshot FROM policies
+                        WHERE team_id=t.id AND id=COALESCE(t.active_policy_id,
+                            (SELECT id FROM policies WHERE team_id=t.id ORDER BY version DESC LIMIT 1))) p ON true
+                    WHERE k.digest=:digest AND k.revoked_at IS NULL AND t.enabled=true
+                    """), {'digest': key_digest(value)})).mappings().one_or_none()
+
     @app.exception_handler(SQLAlchemyError)
     async def database_error(request, exc):
         return error(503,'dependency_unavailable','Database unavailable')
@@ -177,10 +250,12 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
 
     @app.exception_handler(PrivacyUnavailable)
     async def privacy_unavailable(request, exc):
+        request.state.trace_guardrail = 'privacy_unavailable'
         return error(503,'dependency_unavailable','Privacy controls unavailable')
 
     @app.exception_handler(TopicBlocked)
     async def topic_blocked(request, exc):
+        request.state.trace_guardrail = 'blocked_topic'
         return error(403,'blocked_topic','Request blocked by team policy')
 
     @app.exception_handler(InvalidAttempt)
@@ -207,6 +282,27 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
     async def invalid(request, exc):
         if request.url.path.startswith('/api/eval/') and not getattr(app.state,'hooks',False):
             return error(404,'not_found','Not found')
+        if request.url.path == '/v1/chat/completions':
+            authorization = request.headers.get('authorization', '')
+            value = authorization[7:] if authorization.lower().startswith('bearer ') else ''
+            try:
+                identity = await authenticated_identity(value)
+                if identity:
+                    request.state.authenticated_team_id = identity['team_id']
+                    try:
+                        await app.state.redis.incr(f"{app.state.namespace}:metrics:cache:requests")
+                    except RedisError:
+                        pass
+                    with trace_stage('rate_limit'):
+                        await enforce_rate(app, key_id=identity['key_id'], rpm=identity['rpm'],
+                                           namespace=app.state.namespace)
+            except AdmissionRejected as failure:
+                response = error(failure.status, failure.code, failure.message)
+                if failure.retry_after is not None:
+                    response.headers['Retry-After'] = str(failure.retry_after)
+                return response
+            except (SQLAlchemyError, RedisError):
+                return error(503, 'dependency_unavailable', 'Admission authority unavailable')
         return error(400,'invalid_request_error','Invalid request')
 
     @app.get('/healthz')
@@ -274,21 +370,22 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
     async def chat(request:Request,body:Chat):
         authorization=request.headers.get('authorization','')
         value=authorization[7:] if authorization.lower().startswith('bearer ') else ''
-        if not value.startswith('tm_') or len(value)>128:
-            return error(401,'invalid_api_key','Invalid API key')
-        async with app.state.engine.connect() as conn:
-            identity=(await conn.execute(text("""
-                SELECT t.id AS team_id,t.rpm,t.blocked_topics,k.id AS key_id
-                FROM teams t JOIN team_keys k ON k.team_id=t.id
-                WHERE k.digest=:digest AND k.revoked_at IS NULL AND t.enabled=true
-                """),{'digest':key_digest(value)})).mappings().one_or_none()
+        identity = await authenticated_identity(value)
         if not identity:
             return error(401,'invalid_api_key','Invalid API key')
+        request.state.authenticated_team_id = identity['team_id']
+        if identity['policy_version'] is None:
+            raise CatalogUnavailable('Team policy unavailable')
+        request.state.trace_requested_model = (body.model if body.model in app.state.providers
+                                                and not sensitive_identifier(body.model) else 'policy')
+        if identity['purpose'] != 'interactive' and request.headers.get('X-Tomato-Chaos'):
+            return error(400,'invalid_request_error','Service requests cannot use chaos')
         try:
             await app.state.redis.incr(f"{app.state.namespace}:metrics:cache:requests")
         except RedisError:
             pass
-        await enforce_rate(app,key_id=identity['key_id'],rpm=identity['rpm'],namespace=app.state.namespace)
+        with trace_stage('rate_limit'):
+            await enforce_rate(app,key_id=identity['key_id'],rpm=identity['rpm'],namespace=app.state.namespace)
         chaos=None
         if app.state.hooks and request.headers.get('X-Tomato-Chaos'):
             header=request.headers['X-Tomato-Chaos']
@@ -302,9 +399,22 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
         if app.state.privacy is None:
             raise PrivacyUnavailable()
         payload=body.model_dump(exclude_none=True, by_alias=True)
+        prompt = payload.pop('tomato_prompt', None)
+        if prompt is not None:
+            try:
+                with trace_stage('prompt'):
+                    async with app.state.engine.connect() as conn:
+                        version = await resolve_prompt(conn, identity['team_id'], prompt['name'], prompt['version'])
+                    rendered = render_version(version['content'], version['variables_schema'], prompt['variables'])
+            except (PromptNotFound, ValueError):
+                return error(400, 'invalid_request_error', 'Invalid prompt reference or variables')
+            payload['messages'].insert(0, {'role': 'system', 'content': rendered})
+            request.state.prompt_version = version['version']
         try:
-            payload, privacy_found = await app.state.privacy_pool.run(
-                app.state.privacy.request, payload, identity['blocked_topics'])
+            with trace_stage('privacy_input'):
+                payload, privacy_found = await app.state.privacy_pool.run(
+                    app.state.privacy.request, payload, identity['blocked_topics'])
+            request.state.trace_privacy_detected = privacy_found
         except TimeoutError:
             raise PrivacyUnavailable() from None
         schema = None
@@ -314,25 +424,33 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
             # Strict schema streaming is buffered, validated and then emitted as SSE.
             if body.stream:
                 payload['stream'] = False
-        context=await admit(app,team_id=identity['team_id'],key_id=identity['key_id'],
-                            rpm=identity['rpm'],body=payload,chaos=chaos,namespace=app.state.namespace,
-                            request_id=request.state.request_id)
+        with trace_stage('routing_admission'):
+            context=await admit(app,team_id=identity['team_id'],key_id=identity['key_id'],
+                                rpm=identity['rpm'],body=payload,chaos=chaos,namespace=app.state.namespace,
+                                request_id=request.state.request_id,service_purpose=identity['purpose'],
+                                policy_version=identity['policy_version'])
         primary_model_id = context.routing.models[0].candidate.model_id
         cache_info = None
         cache_vector = None
-        if schema is None:
+        request.state.trace_cache_eligible = False
+        if schema is None and prompt is None and identity['purpose'] == 'interactive':
+            request.state.trace_cache_eligible = None
             try:
-                cache_info = await cache_candidate(context, privacy_found=privacy_found)
+                with trace_stage('cache_eligibility'):
+                    cache_info = await cache_candidate(context, privacy_found=privacy_found)
+                request.state.trace_cache_eligible = bool(cache_info)
                 if cache_info:
                     await cache_count(context, 'eligible')
                     if app.state.embedder is None:
                         raise RuntimeError('Local embedding model unavailable')
                     question, namespace, threshold, ttl = cache_info
-                    cache_vector = await app.state.embedding_pool.run(app.state.embedder.encode, question, timeout=3)
-                    async with app.state.engine.connect() as conn:
-                        hit = await cache_lookup(conn, team_id=context.team_id, namespace=namespace,
-                            question=question, vector=cache_vector, threshold=threshold,
-                            embedding_version=getattr(app.state.embedder,'version',EMBEDDING_VERSION))
+                    with trace_stage('embedding'):
+                        cache_vector = await app.state.embedding_pool.run(app.state.embedder.encode, question, timeout=3)
+                    with trace_stage('cache_lookup'):
+                        async with app.state.engine.connect() as conn:
+                            hit = await cache_lookup(conn, team_id=context.team_id, namespace=namespace,
+                                question=question, vector=cache_vector, threshold=threshold,
+                                embedding_version=getattr(app.state.embedder,'version',EMBEDDING_VERSION))
                     if hit:
                         await check_hit_budget(context)
                         try:
@@ -380,8 +498,10 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
                 raise
         if body.stream and schema is None:
             try:
-                opened, safe_source, safe_prefetched = await open_secure_stream(
-                    context, app.state.privacy, app.state.privacy_pool, identity['blocked_topics'])
+                with trace_stage('stream_prefetch'):
+                    opened, safe_source, safe_prefetched = await open_secure_stream(
+                        context, app.state.privacy, app.state.privacy_pool, identity['blocked_topics'])
+                request.state.trace_ttft_ms = opened.ttft_ms
             except BaseException:
                 await finalise_safely(context.leases.close())
                 raise
@@ -441,7 +561,12 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
                         except (SQLAlchemyError, ValueError):
                             await cache_count(context, 'error')
                     yield 'data: [DONE]\n\n'
-                except (AdmissionRejected, InvalidToolOrigin, ProviderError, PrivacyUnavailable, TopicBlocked, SQLAlchemyError, RedisError, TimeoutError):
+                except (AdmissionRejected, InvalidToolOrigin, ProviderError, PrivacyUnavailable, TopicBlocked, SQLAlchemyError, RedisError, TimeoutError) as exc:
+                    request.state.trace_stream_failed = True
+                    if isinstance(exc, TopicBlocked):
+                        request.state.trace_guardrail = 'blocked_topic'
+                    elif isinstance(exc, PrivacyUnavailable):
+                        request.state.trace_guardrail = 'privacy_unavailable'
                     yield 'data: '+json.dumps({'error':{'message':'Provider stream failed',
                           'type':'server_error','code':'provider_unavailable','param':None}})+'\n\n'
                 finally:
@@ -458,7 +583,8 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
         try:
             selected,result=await complete(context)
             try:
-                result = await app.state.privacy_pool.run(app.state.privacy.response, result, identity['blocked_topics'])
+                with trace_stage('privacy_output'):
+                    result = await app.state.privacy_pool.run(app.state.privacy.response, result, identity['blocked_topics'])
             except TimeoutError:
                 raise PrivacyUnavailable() from None
             try:
@@ -481,6 +607,7 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
                 context.body = repair
                 context.request = repair_request_shape
                 context.routing = replace(context.routing,models=(repair_selected,),fallback_enabled=False)
+                context.repairing = True
                 try:
                     _,result = await complete(context,attempt_limit=1)
                     result = await app.state.privacy_pool.run(app.state.privacy.response, result, identity['blocked_topics'])

@@ -53,11 +53,14 @@ def conservative_input_tokens(body: dict) -> int:
 
 async def resolve_routing(connection, *, team_id, requested_model: str, request: RoutingRequest,
                           configured_models: set[str], configured_providers: set[str], synthetic: bool = False,
-                          as_of=None) -> RoutingDecision:
-    policy = (await connection.execute(text("""
+                          as_of=None, policy_version=None) -> RoutingDecision:
+    policy_condition = ('version=:version' if policy_version is not None else '''id=COALESCE(
+            (SELECT active_policy_id FROM teams WHERE id=:team),
+            (SELECT id FROM policies WHERE team_id=:team ORDER BY version DESC LIMIT 1))''')
+    policy = (await connection.execute(text(f"""
         SELECT version,strategy,allowed_models,fallback_enabled,quality_task,quality_prompt_version_id
-        FROM policies WHERE team_id=:team ORDER BY version DESC LIMIT 1
-        """), {"team": team_id})).mappings().one_or_none()
+        FROM policies WHERE team_id=:team AND {policy_condition}
+        """), {"team": team_id, "version": policy_version})).mappings().one_or_none()
     if not policy or not isinstance(policy["allowed_models"], list):
         raise CatalogUnavailable("Team policy is unavailable")
     allowed = set(policy["allowed_models"])

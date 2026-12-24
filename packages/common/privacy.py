@@ -135,7 +135,9 @@ class PrivacyScanner:
             "nlp_engine_name": "spacy", "models": [{"lang_code": "en", "model_name": model}]})
         analyzer = AnalyzerEngine(nlp_engine=provider.create_engine(), supported_languages=["en"],
                                   log_decision_process=False)
-        return cls(analyzer, AnonymizerEngine())
+        scanner = cls(analyzer, AnonymizerEngine())
+        scanner.scan('Synthetic readiness probe.')
+        return scanner
 
     def _matches(self, value):
         from presidio_analyzer import RecognizerResult

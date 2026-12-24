@@ -5,6 +5,13 @@ The local gateway uses FastAPI, PostgreSQL, Redis, Alembic and HTTPX. Provider a
 ```mermaid
 flowchart LR
   SDK[Client] --> GW[Authenticated gateway]
+  Admin[Administrator] --> CP[Control plane]
+  CP --> PG
+  CP --> R
+  Eval[Evaluation worker] --> GW
+  GW --> R
+  R --> Trace[Trace worker]
+  Trace --> PG
   GW --> PG[(PostgreSQL: policies, prices, reservations, ledger)]
   GW --> R[(Redis: RPM, leases, breakers)]
   GW --> A[Anthropic adapter]
@@ -18,6 +25,8 @@ flowchart LR
 Each request loads the team's versioned policy and filters enabled, allowed models by capability, context and output limits before ranking. Cheapest uses a conservative request-specific token estimate and the pinned price tier; fastest uses observed nonstream latency or stream time-to-first-token and labelled cold-start priors; best-quality uses a scoped approved score or labelled bootstrap order. A known disallowed model is rejected. An unknown model, including `auto`, uses the team policy.
 
 The gateway owns a bounded attempt schedule, backoff and deadline. Redis coordinates provider and credential circuit breakers, one half-open probe, per-key RPM, and expiring global, team and provider leases. Request-local chaos excludes the named provider without recording a fictitious call or modifying shared health. An SSE response can fall back before its first meaningful event; after commitment an interruption ends the stream without a success marker or provider switch. No SDK retries are hidden under the gateway policy.
+
+The active policy pointer and its blocked-topic snapshot are read together at authentication and pinned for the lifetime of a request; drafting a policy does not activate it. Promotion updates the pointer and team topic settings in one transaction. The gateway rereads PostgreSQL per request, so an invalidation notification is an optimization rather than the sole source of correctness.
 
 Tool-call origins are stored per tenant with an expiry and pin follow-up history to the original provider and returned model. Unknown external tool histories disable fallback. Signed Anthropic thinking and Gemini reasoning state are rejected rather than invented or discarded. These restrictions and provider-specific state mean tool histories cannot generally be replayed to an arbitrary fallback provider.
 
@@ -39,8 +48,18 @@ For a real catalog, a provider-returned model ID that does not match the request
 
 `scripts/configure_catalog.py` installs explicitly supplied, versioned pricing and exchange-rate snapshots; it does not fetch an exchange rate. `scripts/reconcile_finance.py` is a local operator tool with dry-run defaults. Its statement settlement requires an operator-provided amount and evidence reference; it does not retrieve provider invoices automatically. Redis-backed accounting pause and an active-lease barrier coordinate recovery across instances.
 
+## Control plane, evaluation and tracing
+
+The control plane has separate administrator credentials, scrypt password hashes and revocable, short-lived opaque bearer sessions. Team-scoped administrators and viewers are checked before accessing team resources; team gateway keys cannot authorize admin writes. Prompt content and synthetic evaluation cases pass local privacy checks before storage. Templates and versions are immutable; promotion changes a scoped pointer. Gateway prompt references resolve against the authenticated team and are rendered before privacy scanning. Requests using registered prompts bypass caching until prompt-version cache namespacing is implemented.
+
+Evaluation-purpose credentials are marked in the database rather than by a caller-controlled header. The gateway requires an explicit eligible model, bypasses cache and cross-model fallback, permits one upstream attempt, and applies separate service capacity limits. A worker claims each result durably before sending and marks stale in-flight cases interrupted instead of replaying a possibly paid request. Results retain score, timing and ledger-backed cost when available, never raw provider responses. Redis notifications are wake-ups; durable database polling recovers missed notifications. Shadow-purpose credentials receive the same cache/fallback restrictions, but there is no shadow worker yet.
+
+Evaluation cases record the actual generation settings selected from catalog capabilities. For example, a model that does not support a temperature parameter uses its provider default; comparisons disclose that difference. The disabled private evaluation harness verifies the fixed dataset, prompt versions, run bindings, model IDs, budget configuration and call ceiling before starting a loopback gateway. It requests provider token-count estimates before each generation; those estimates can differ from billed usage, so they are not an absolute financial guarantee. The normal real-traffic gate remains closed and running the harness requires separate owner approval.
+
+Gateway trace events enter a bounded in-process queue and are published asynchronously to a size-limited Redis stream. When the stream is full, new trace events are dropped instead of deleting pending events. The trace worker commits an idempotent, metadata-only PostgreSQL projection before acknowledging an event; abandoned messages can be reclaimed, malformed events reach a payload-free dead-letter stream, and retention avoids pending entries. Tracing is best-effort and does not determine financial settlement. A trace's attempts and cost are read from the authoritative ledger. Queue overflow and uncertain publish failures are counted on a best-effort basis; counters can be lost in a process crash during an outage. Current metrics include request latency, available TTFT, error/cache/fallback counts and ledger spend. The residual timing subtracts time awaited in the upstream HTTP client from elapsed request time; it includes downstream backpressure and excludes some HTTP-client processing. It is not a precise gateway-only benchmark. Full span coverage and the separately specified load benchmark remain open.
+
 ## Deployment boundary
 
-General real-provider chat and production readiness remain disabled until mandatory privacy controls are implemented. The local tests inject deterministic HTTP transports. An owner-approved, bounded synthetic-prompt smoke injected real network transports into a loopback-only application and verified both forced-fallback directions; this was not a public deployment. No hosted CI or public release is claimed. See [README.md](README.md) and [AI_USAGE_LOG.md](AI_USAGE_LOG.md) for verification and status.
+General real-provider chat and production readiness remain disabled pending verification and owner review of the privacy controls. The local tests inject deterministic HTTP transports. An owner-approved, bounded synthetic-prompt smoke injected real network transports into a loopback-only application and verified both forced-fallback directions; this was not a public deployment. No hosted CI or public release is claimed. See [README.md](README.md) and [AI_USAGE_LOG.md](AI_USAGE_LOG.md) for verification and status.
 
-Day 3 privacy and cache controls have local synthetic test evidence, but their limitations require architectural review before enabling general traffic. In particular, detection cannot guarantee all sensitive content is found; semantic caching is limited to a small public FAQ allowlist; future evaluation and shadow workers must bypass the cache before those paths are enabled.
+Day 3 privacy and cache controls have local synthetic test evidence, but their limitations require architectural review before enabling general traffic. In particular, detection cannot guarantee all sensitive content is found; semantic caching is limited to a small public FAQ allowlist. Evaluation and shadow credentials bypass the cache in gateway tests; a future shadow worker must use the shadow credential path and retain that bypass.

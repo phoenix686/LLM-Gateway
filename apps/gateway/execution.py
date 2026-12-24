@@ -5,6 +5,7 @@ stream is finished or cancelled. Financial records are always settled or left
 conservatively reserved before another upstream attempt begins.
 """
 import asyncio
+from packages.common.timing import trace_stage
 import hashlib
 import os
 import secrets
@@ -161,9 +162,12 @@ class RequestContext:
     price_as_of: datetime
     price_tiers: dict
     attempt_ordinal: int = 0
+    service_purpose: str = 'interactive'
+    initial_model_id: str | None = None
+    repairing: bool = False
 
 
-async def admit(app, *, team_id, key_id, rpm, body, chaos, namespace, request_id):
+async def admit(app, *, team_id, key_id, rpm, body, chaos, namespace, request_id, service_purpose='interactive', policy_version=None):
     if app.state.financial_paused or await app.state.redis.get(f"{namespace}:accounting:paused"):
         raise AdmissionRejected(503, "dependency_unavailable", "Financial reconciliation required")
     now = asyncio.get_running_loop().time()
@@ -189,7 +193,11 @@ async def admit(app, *, team_id, key_id, rpm, body, chaos, namespace, request_id
                     requested_model=requested_model, request=request,
                     configured_models=set(app.state.providers),
                     configured_providers=set(app.state.provider_clients),
-                    synthetic=app.state.synthetic_catalog, as_of=price_as_of)
+                    synthetic=app.state.synthetic_catalog, as_of=price_as_of, policy_version=policy_version)
+        if service_purpose in ('evaluation', 'shadow'):
+            if not routing.models or routing.models[0].candidate.model_id != body['model']:
+                raise AdmissionRejected(400, 'invalid_request_error', 'Service requests require an explicit eligible model')
+            routing = replace(routing, models=routing.models[:1], fallback_enabled=False)
         if origin:
             pinned = replace(routing.models[0], native_model=origin[1])
             routing = replace(routing, models=(pinned,))
@@ -209,7 +217,15 @@ async def admit(app, *, team_id, key_id, rpm, body, chaos, namespace, request_id
         raise AdmissionRejected(503, "dependency_unavailable", "Budget configuration unavailable")
     leases = LeaseSet(app.state.redis)
     try:
-        if not await leases.add(f"{namespace}:global", configured_limit("GATEWAY_MAX_INFLIGHT", "100"),
+        global_capacity = configured_limit("GATEWAY_MAX_INFLIGHT", "100")
+        if service_purpose in ('evaluation', 'shadow'):
+            headroom = configured_limit('SERVICE_PRODUCTION_HEADROOM', '20')
+            service_limit = min(configured_limit('SERVICE_MAX_INFLIGHT', '2'), global_capacity - headroom)
+            if service_limit < 1 or not await leases.add(f'{namespace}:service:combined', global_capacity - headroom):
+                raise AdmissionRejected(503, 'overloaded', 'Service capacity unavailable')
+            if not await leases.add(f'{namespace}:service:{service_purpose}', service_limit):
+                raise AdmissionRejected(503, 'overloaded', 'Service capacity unavailable')
+        if not await leases.add(f"{namespace}:global", global_capacity,
                                 pause_key=f"{namespace}:accounting:paused"):
             raise AdmissionRejected(503, "overloaded", "Gateway overloaded")
         if not await leases.add(f"{namespace}:team:{team_id}", configured_limit("TEAM_MAX_INFLIGHT", "20")):
@@ -221,7 +237,9 @@ async def admit(app, *, team_id, key_id, rpm, body, chaos, namespace, request_id
         await leases.close()
         raise
     return RequestContext(app, team_id, body, routing, request, now + (60 if request.stream else 30),
-                          leases, namespace, chaos, global_limit, global_tokens, UUID(request_id), price_as_of, price_tiers)
+                          leases, namespace, chaos, global_limit, global_tokens, UUID(request_id), price_as_of,
+                          price_tiers, service_purpose=service_purpose,
+                          initial_model_id=routing.models[0].candidate.model_id)
 
 
 async def reserve(context, selected):
@@ -236,7 +254,11 @@ async def reserve(context, selected):
                         input_rate, output_rate,
                         context.routing.fx_rate)
     context.attempt_ordinal += 1
+    attempt_kind = ('repair' if context.repairing else
+                    'fallback' if model.model_id != context.initial_model_id else
+                    'retry' if context.attempt_ordinal > 1 else 'initial')
     snapshot = {"model": model.model_id, "provider": model.provider,
+                "attempt_kind": attempt_kind,
                 "catalog_version": model.catalog_version, "policy_version": context.routing.policy_version,
                 "native_model_requested": selected.native_model, "input_token_ceiling": selected.price_input_ceiling,
                 "price_id": selected.price_id, "price_version": selected.price_version,
@@ -263,8 +285,16 @@ async def reserve(context, selected):
     return attempt_id
 
 
-async def settle(context, selected, attempt_id, usage, actual_model=None):
+async def settle(context, selected, attempt_id, usage, actual_model=None, error_class=None, attempt_elapsed_ms=None):
     async with context.app.state.engine.begin() as connection:
+        allowed_errors = {'rate_limited', 'credential_error', 'provider_error', 'invalid_request',
+                          'timeout', 'network_error', 'invalid_response', 'ignore'}
+        if error_class is not None and error_class not in allowed_errors:
+            error_class = 'unknown'
+        await connection.execute(text("""UPDATE usage_attempts SET error_class=COALESCE(error_class,:error),
+            attempt_elapsed_ms=COALESCE(attempt_elapsed_ms,:elapsed) WHERE id=:id
+            AND status IN ('POSSIBLY_SENT','UNKNOWN')"""),
+            {'error': error_class, 'elapsed': attempt_elapsed_ms, 'id': attempt_id})
         if not usage or usage.get("prompt_tokens") is None or usage.get("completion_tokens") is None:
             await mark_unknown(connection, attempt_id, actual_model=actual_model)
             return
@@ -373,16 +403,17 @@ async def store_tool_calls(context, selected, actual_model, call_ids):
 
 async def record_latency(context, selected, milliseconds, *, streaming):
     """Record successful real observations; never include request-local chaos."""
-    if context.chaos:
+    if context.chaos or context.service_purpose != 'interactive':
         return
     column = "stream_ttft_ewma_ms" if streaming else "latency_ewma_ms"
     samples = "stream_ttft_samples" if streaming else "latency_samples"
+    observed_at = "stream_ttft_observed_at" if streaming else "latency_observed_at"
     value = Decimal(str(max(0.0, milliseconds))).quantize(Decimal("0.001"))
     async with context.app.state.engine.begin() as connection:
         await connection.execute(text(f"""
             UPDATE models SET {column}=CASE WHEN {samples}=0 THEN :value
                 ELSE ({column} * 0.8 + :value * 0.2) END,
-                {samples}={samples}+1
+                {samples}={samples}+1,{observed_at}=CURRENT_TIMESTAMP
             WHERE id=:model
             """), {"value": value, "model": selected.candidate.model_id})
 
@@ -393,6 +424,8 @@ def _schedule(context):
         models = [model for model in models if model.candidate.provider != context.chaos]
     if not models:
         return []
+    if context.service_purpose != 'interactive':
+        return models[:1]
     # One retry on the primary, then prefer an independent provider.
     alternate = next((model for model in models[1:]
                       if model.candidate.provider != models[0].candidate.provider), None)
@@ -431,7 +464,8 @@ async def _acquire_attempt(context, selected):
             await _release_probe(context, provider_key, provider_mode, provider_owner)
             await _release_probe(context, credential_key, credential_mode, credential_owner)
             return None
-        attempt = await reserve(context, selected)
+        with trace_stage('budget_reserve'):
+            attempt = await reserve(context, selected)
     except BaseException:
         await lease.close()
         await _release_probe(context, provider_key, provider_mode, provider_owner)
@@ -445,7 +479,10 @@ async def _acquire_attempt(context, selected):
 async def _finish_attempt(context, selected, acquired, usage, category, actual_model=None):
     try:
         try:
-            await settle(context, selected, acquired.attempt_id, usage, actual_model)
+            with trace_stage('settlement'):
+                await settle(context, selected, acquired.attempt_id, usage, actual_model,
+                             error_class=None if category == 'success' else category,
+                             attempt_elapsed_ms=(asyncio.get_running_loop().time()-acquired.started)*1000)
         except (SQLAlchemyError, InvalidAttempt):
             context.app.state.financial_paused = True
             try:
@@ -486,8 +523,9 @@ async def complete(context, *, attempt_limit=3):
         if acquired is None:
             continue
         try:
-            response = await run_guarded(_adapter(context, selected).complete(context.body),
-                                         context.deadline, context.leases, acquired.lease)
+            with trace_stage('provider_attempt'):
+                response = await run_guarded(_adapter(context, selected).complete(context.body),
+                                             context.deadline, context.leases, acquired.lease)
         except BaseException as exc:
             category = ("timeout" if isinstance(exc, TimeoutError) else
                         exc.failure.category if isinstance(exc, ProviderError) else "ignore")

@@ -3,7 +3,7 @@ import threading
 
 import pytest
 
-from apps.gateway.cpu_pool import BoundedCpuPool
+from packages.common.cpu_pool import BoundedCpuPool
 
 
 @pytest.mark.asyncio

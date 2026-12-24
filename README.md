@@ -1,8 +1,8 @@
 # Tomato AI gateway
 
-Local OpenAI-compatible chat gateway with Anthropic and Google Gemini. The gateway has persistent team and key registration, policy-driven routing, non-streaming and SSE completions, function-tool round trips, admission controls and per-attempt accounting. Milestone 2 has local synthetic integration evidence and an approved bounded real-provider routing and fallback smoke; architectural review and public acceptance remain pending.
+Local OpenAI-compatible chat gateway with Anthropic and Google Gemini. The gateway has persistent team and key registration, policy-driven routing, non-streaming and SSE completions, function-tool round trips, admission controls and per-attempt accounting. Milestone 2 was approved for its verified local scope, including an approved bounded real-provider routing and fallback smoke; public acceptance remains pending.
 
-The current implementation and service boundaries are described in [ARCHITECTURE.md](ARCHITECTURE.md). General real-provider traffic remains disabled until required privacy controls are implemented.
+The current implementation and service boundaries are described in [ARCHITECTURE.md](ARCHITECTURE.md). General real-provider traffic remains disabled pending privacy verification and owner review.
 
 ## Feature status
 
@@ -11,12 +11,12 @@ The local Day 1 gateway is verified with two real providers. Every public/live a
 | Requirement | Feature | Status | Evidence or remaining work |
 |---|---|---|---|
 | M1 | OpenAI-compatible gateway | Local and real-provider verified | Authenticated text, SSE, tool calls/results, evaluator hooks and team primary selection; public acceptance pending. |
-| M2 | Routing and resilience | Locally verified; review pending | Policy ranking, bounded retry/fallback, Redis breakers and request-local chaos exercise the application boundary. An approved six-call loopback smoke verified both actual provider identifiers and both real chaos directions, including streaming. |
+| M2 | Routing and resilience | Approved for verified local scope | Policy ranking, bounded retry/fallback, Redis breakers and request-local chaos exercise the application boundary. An approved six-call loopback smoke verified both actual provider identifiers and both real chaos directions, including streaming. |
 | M3 | Budgets and rate limits | Local synthetic verification | PostgreSQL reservations and settlement, cached-token categories, recovery, per-key RPM and shared concurrency leases are exercised locally; missing or unpriceable usage requires operator reconciliation. |
-| M4 | Semantic cache | Locally tested; review pending | Tenant/policy/model-scoped pgvector cache, local embeddings, TTL and deny-first FAQ eligibility; future evaluation and shadow worker bypass remains unverified. |
+| M4 | Semantic cache | Locally tested; review pending | Tenant/policy/model-scoped pgvector cache, local embeddings, TTL and deny-first FAQ eligibility. Evaluation and shadow credentials bypass the cache in gateway tests; a shadow worker does not yet exist. |
 | M5 | Guardrails | Locally tested; review pending | Local Presidio and deterministic recognizers, blocked topics, stream sanitization and one bounded schema repair; broad privacy guarantees and public deployment are not claimed. |
-| M6 | Prompt registry and evaluation | Planned | Immutable versions, datasets, experiments and promotion pending. |
-| M7 | Observability | Partial foundation | Request correlation and provider headers exist; durable asynchronous traces and dashboards pending. |
+| M6 | Prompt registry and evaluation | Local implementation in progress | Scoped prompt versions and promotion, synthetic datasets, evaluation runs and score approval have local tests; real-provider evaluations and final acceptance remain pending. |
+| M7 | Observability | Local implementation in progress | Metadata-only Redis trace projection and initial tenant-scoped metrics exist; full timing, failure coverage and deployment verification remain pending. |
 | M8 | Refund agent | Planned | Mock orders, gateway-only tool loop and traceable confirmation pending. |
 | E1 | Engineering | In progress | Reproducible local setup, migrations, Windows/Linux test suite and CI configuration present; hosted CI, deployment and public verification pending. |
 | G1 | Admin UI | Planned | Control plane and UI pending. |
@@ -45,7 +45,15 @@ The example password is for the isolated synthetic test database only. Both data
 
 Start the application for local health checks with `python -m uvicorn apps.gateway.main:app --host 127.0.0.1 --port 8000 --no-access-log`. `GET /healthz` reports liveness. `GET /readyz` requires the actual safety controls for normal real traffic. The integration tests inject deterministic upstream transports; the approved real smoke injects a bounded network transport and starts the gateway on a temporary loopback port.
 
+For the optional containerized local services, first migrate the database as above, set `INTERNAL_DATABASE_URL` to the same database using host `postgres` and port `5432`, then run `docker compose --profile local-app up -d`. The gateway and control ports bind only to `127.0.0.1` on the host. The evaluation worker has a separate `evaluation` profile and remains disabled by default. URL-encode any special characters in the database password.
+
 Configure real credentials privately via process environment or the existing ignored .env (see .env.example). The default test-model catalog is used when an explicit provider model is absent. Real smoke scripts require separate approval for new paid scope and RUN_REAL_PROVIDERS=1. They must use synthetic inputs only.
+
+The separate control-plane service can be started locally with `python -m uvicorn apps.control.main:app --host 127.0.0.1 --port 8001 --no-access-log` after applying migrations. Provision an administrator with `python -m scripts.provision_control_admin` using private `CONTROL_ADMIN_LOGIN` and `CONTROL_ADMIN_PASSWORD` environment values; `CONTROL_ADMIN_TEAM_ID` optionally scopes access to one team, and `CONTROL_ADMIN_ROLE` may be `admin` or `viewer`. The password must contain at least 16 characters. The command does not print it. Admin login returns a scoped bearer session; team gateway keys do not grant administrator access. Do not expose this local service publicly without a separate security and deployment review.
+
+The local trace projector is `python -m apps.trace_worker.worker`; the evaluation worker is `python -m apps.eval_worker.worker`, with an evaluation-purpose team key in `EVAL_GATEWAY_KEY` and the local gateway URL in `GATEWAY_INTERNAL_URL`. The worker is disabled unless `EVAL_RUN_ENABLED=true` is explicitly set, and it requires a specific `EVAL_RUN_ID` and `EVAL_MAX_CALLS` ceiling. Evaluations can consume provider quota and require explicit approval for paid traffic; normal real-provider gateway requests remain disabled. The included 30-case fixture contains synthetic decision cases, not measured model results. Failed or interrupted cases count in evaluation accuracy denominators; actual model scores require a completed, separately approved run.
+
+`scripts/milestone4_real_eval.py` is a disabled-by-default private loopback harness prepared for a separately approved evaluation. It checks that the selected run exactly matches the synthetic fixtures, requires explicit call and budget settings, and checks provider-reported input-token estimates before generation. Token counts and cost calculations are estimates, not a guarantee of the final bill. Do not enable it without reviewing the privacy gate and obtaining approval for the precise paid scope.
 
 ## HTTP contract examples
 

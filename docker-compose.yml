@@ -23,5 +23,75 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+  gateway:
+    profiles: [local-app]
+    build: .
+    image: tomato-local
+    command: ["python", "-m", "uvicorn", "apps.gateway.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    environment:
+      DATABASE_URL: ${INTERNAL_DATABASE_URL:-}
+      REDIS_URL: redis://redis:6379/0
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+      ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-false}
+    ports:
+      - "127.0.0.1:18000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+  control:
+    profiles: [local-app]
+    build: .
+    image: tomato-local
+    command: ["python", "-m", "uvicorn", "apps.control.main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log"]
+    environment:
+      DATABASE_URL: ${INTERNAL_DATABASE_URL:-}
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "127.0.0.1:18001:8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+  trace-worker:
+    profiles: [local-app]
+    build: .
+    image: tomato-local
+    command: ["python", "-m", "apps.trace_worker.worker"]
+    restart: on-failure
+    environment:
+      DATABASE_URL: ${INTERNAL_DATABASE_URL:-}
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+  eval-worker:
+    profiles: [evaluation]
+    build: .
+    image: tomato-local
+    command: ["python", "-m", "apps.eval_worker.worker"]
+    restart: on-failure
+    environment:
+      DATABASE_URL: ${INTERNAL_DATABASE_URL:-}
+      REDIS_URL: redis://redis:6379/0
+      GATEWAY_INTERNAL_URL: http://gateway:8000/v1/
+      EVAL_GATEWAY_KEY: ${EVAL_GATEWAY_KEY:-}
+      EVAL_RUN_ENABLED: ${EVAL_RUN_ENABLED:-false}
+      EVAL_RUN_ID: ${EVAL_RUN_ID:-}
+      EVAL_MAX_CALLS: ${EVAL_MAX_CALLS:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      gateway:
+        condition: service_started
 volumes:
   postgres_data:

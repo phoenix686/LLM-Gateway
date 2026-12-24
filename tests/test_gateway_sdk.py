@@ -108,6 +108,31 @@ async def test_disabled_hooks_and_invalid_requests(monkeypatch):
             assert response.status_code==400
             assert response.json()['error']['code']=='invalid_request_error'
             assert not calls
+
+
+async def test_authenticated_invalid_request_counts_toward_key_rate(monkeypatch):
+    if not os.getenv('RUN_LOCAL_INFRA_TESTS'):
+        pytest.skip('local PostgreSQL and Redis required')
+    monkeypatch.setenv('ENABLE_EVAL_HOOKS', 'true')
+    calls = []
+    app = create_app(upstream_transport=httpx.MockTransport(lambda request: calls.append(request) or upstream(request)),
+                     synthetic_models={'anthropic': 'test-anthropic'})
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            key = (await client.post('/api/eval/team', json={'rpm': 1})).json()['api_key']
+            headers = {'Authorization': 'Bearer ' + key}
+            body = {'model': 'auto', 'messages': [{'role': 'user', 'content': 'synthetic'}], 'n': 2}
+            invalid = await client.post('/v1/chat/completions', headers=headers, json=body)
+            assert invalid.status_code == 400
+            body.pop('n')
+            limited = await client.post('/v1/chat/completions', headers=headers, json=body)
+            assert limited.status_code == 429 and limited.json()['error']['code'] == 'rate_limit_exceeded'
+            second_key = (await client.post('/api/eval/team', json={'rpm': 1})).json()['api_key']
+            second_headers = {'Authorization': 'Bearer ' + second_key, 'Content-Type': 'application/json'}
+            malformed = await client.post('/v1/chat/completions', headers=second_headers, content='{"model":')
+            assert malformed.status_code == 400
+            assert (await client.post('/v1/chat/completions', headers=second_headers, json=body)).status_code == 429
+            assert not calls
 @pytest.mark.parametrize('model',['test-anthropic','test-gemini'])
 async def test_streamed_tool_round_trip(monkeypatch,model):
     if not os.getenv('RUN_LOCAL_INFRA_TESTS'):

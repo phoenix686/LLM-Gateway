@@ -6,6 +6,8 @@ COPY requirements.lock ./
 RUN pip install --no-cache-dir -r requirements.lock
 COPY pyproject.toml alembic.ini ./
 COPY apps/ ./apps/
+COPY packages/ ./packages/
+COPY fixtures/ ./fixtures/
 COPY migrations/ ./migrations/
 COPY scripts/ ./scripts/
 COPY tests/ ./tests/

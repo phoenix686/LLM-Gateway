@@ -187,12 +187,15 @@ async def test_retry_then_fallback_creates_one_reservation_per_attempt(monkeypat
             assert calls == ["anthropic", "anthropic", "gemini"]
         async with app.state.engine.connect() as connection:
             attempts = (await connection.execute(text("""
-                SELECT a.status,a.ordinal,a.price_snapshot,a.actual_tokens FROM usage_attempts a
+                SELECT a.status,a.ordinal,a.price_snapshot,a.actual_tokens,a.error_class,a.attempt_elapsed_ms FROM usage_attempts a
                 JOIN team_keys k ON k.team_id=a.team_id WHERE k.digest=:digest ORDER BY a.ordinal
             """), {"digest": key_digest(key)})).mappings().all()
             assert [row["status"] for row in attempts] == ["UNKNOWN", "UNKNOWN", "SETTLED"]
             assert [row["ordinal"] for row in attempts] == [1, 2, 3]
             assert [row["price_snapshot"]["provider"] for row in attempts] == calls
+            assert [row["price_snapshot"]["attempt_kind"] for row in attempts] == ['initial', 'retry', 'fallback']
+            assert [row['error_class'] for row in attempts] == ['rate_limited', 'rate_limited', None]
+            assert all(row['attempt_elapsed_ms'] >= 0 for row in attempts)
             assert attempts[-1]["actual_tokens"] == 5
 
 
@@ -266,6 +269,13 @@ async def test_interrupted_stream_never_falls_back_or_finishes(monkeypatch):
             assert "first" in response.text and "provider_unavailable" in response.text
             assert "resolved-anthropic-v1" in response.text and "[DONE]" not in response.text
             assert len(calls) == 1
+            await app.state.trace_publisher.queue.join()
+            trace_entries = await app.state.redis.xrange(app.state.namespace + ':trace:stream')
+            event = next(json.loads(fields[b'event']) for _, fields in trace_entries
+                         if json.loads(fields[b'event'])['request_id'] == response.headers['x-request-id'])
+            assert event['outcome'] == 'stream_error' and event['http_status'] == 200
+            assert event['ttft_ms'] is not None
+            assert event['upstream_http_wait_ms'] >= 0 and event['residual_elapsed_ms'] >= 0
         async with app.state.engine.connect() as connection:
             rows = (await connection.execute(text("""
                 SELECT a.status,a.actual_model FROM usage_attempts a JOIN team_keys k ON k.team_id=a.team_id

@@ -29,7 +29,7 @@ class ReconciliationRequired(Exception):
 async def reserve_attempt(connection, *, attempt_id: UUID, team_id: UUID,
                           global_period_id: UUID, team_period_id: UUID,
                           tokens: int, amount_inr: Decimal, price_snapshot: dict,
-                          request_id: UUID | None = None, ordinal: int | None = None,
+                          request_id: UUID | None = None, ordinal: int | None = None, session_ref: str | None = None,
                           global_limit_inr: Decimal | None = None,
                           global_token_limit: int | None = None):
     if (tokens < 0 or not amount_inr.is_finite() or amount_inr < 0
@@ -76,11 +76,12 @@ async def reserve_attempt(connection, *, attempt_id: UUID, team_id: UUID,
             raise BudgetExceeded("budget_exceeded")
     await connection.execute(text("""
         INSERT INTO usage_attempts
-        (id,team_id,team_period_id,global_period_id,reserved_tokens,reserved_inr,status,price_snapshot,request_id,ordinal)
-        VALUES (:id,:team,:team_period,:global_period,:tokens,:amount,'PREPARED',CAST(:snapshot AS JSON),:request_id,:ordinal)
+        (id,team_id,team_period_id,global_period_id,reserved_tokens,reserved_inr,status,price_snapshot,request_id,ordinal,session_ref)
+        VALUES (:id,:team,:team_period,:global_period,:tokens,:amount,'PREPARED',CAST(:snapshot AS JSON),:request_id,:ordinal,:session_ref)
         """), {"id": attempt_id, "team": team_id, "team_period": team_period_id,
                "global_period": global_period_id, "tokens": tokens, "amount": amount_inr,
-               "snapshot": json.dumps(price_snapshot), "request_id": request_id, "ordinal": ordinal})
+               "snapshot": json.dumps(price_snapshot), "request_id": request_id, "ordinal": ordinal,
+               "session_ref": session_ref})
     for row in periods:
         await connection.execute(text("""
             UPDATE budget_periods SET reserved_tokens=reserved_tokens+:tokens,

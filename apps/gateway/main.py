@@ -439,7 +439,8 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
             context=await admit(app,team_id=identity['team_id'],key_id=identity['key_id'],
                                 rpm=identity['rpm'],body=payload,chaos=chaos,namespace=app.state.namespace,
                                 request_id=request.state.request_id,service_purpose=identity['purpose'],
-                                policy_version=identity['policy_version'])
+                                policy_version=identity['policy_version'],
+                                session_ref=getattr(request.state, 'trace_session_ref', None))
         primary_model_id = context.routing.models[0].candidate.model_id
         cache_info = None
         cache_vector = None

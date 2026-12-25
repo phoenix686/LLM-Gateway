@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Synthetic refund playground</title>
+  <link rel="stylesheet" href="/playground-assets/style.css">
+  <script src="/playground-assets/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">TOMATO AI / DEMO</p>
+      <h1>Refund playground</h1>
+      <p>Synthetic orders only. Do not enter real customer information. No real payments or refunds are made.</p>
+    </header>
+    <p id="notice" role="status" aria-live="polite"></p>
+    <section id="login-panel">
+      <h2>Sign in</h2>
+      <form id="login-form">
+        <label>Demo login <input id="login" autocomplete="username" required></label>
+        <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
+        <button type="submit">Sign in</button>
+      </form>
+    </section>
+    <section id="chat-panel" hidden>
+      <div class="section-heading">
+        <h2>Ask about an order</h2>
+        <button id="sign-out" class="secondary" type="button">Sign out</button>
+      </div>
+      <p>Ask a question, review any proposal, then approve or deny it. This demo only supports full refunds for eligible damaged or cancelled orders. Select an order and reason to request a proposal. Assistant replies do not confirm a refund.</p>
+      <div id="reply" class="output" role="log" aria-live="polite" aria-label="Conversation"></div>
+      <form id="chat-form">
+        <label>Order <select id="order"><option value="">Select an order</option></select></label>
+        <label>Reason
+          <select id="reason">
+            <option value="">Select a reason</option>
+            <option value="damaged">Delivered damaged</option>
+            <option value="cancelled">Cancelled order</option>
+          </select>
+        </label>
+        <label>Message <textarea id="message" rows="3" maxlength="4096" required></textarea></label>
+        <label class="checkbox"><input id="request-refund" type="checkbox"> Request a refund proposal</label>
+        <button id="chat-submit" type="submit">Send message</button>
+      </form>
+      <p class="history-note">The last 50 messages are shown only in this tab until refresh or sign-out. Earlier messages are not sent with new questions.</p>
+      <div id="proposal" class="proposal" hidden>
+        <h3>Confirm your decision</h3>
+        <p id="proposal-details"></p>
+        <div class="actions">
+          <button id="approve" type="button">Approve synthetic refund</button>
+          <button id="deny" class="secondary" type="button">Deny</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

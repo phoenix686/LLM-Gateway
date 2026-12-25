@@ -161,13 +161,15 @@ class RequestContext:
     request_id: UUID
     price_as_of: datetime
     price_tiers: dict
+    session_ref: str | None = None
     attempt_ordinal: int = 0
     service_purpose: str = 'interactive'
     initial_model_id: str | None = None
     repairing: bool = False
 
 
-async def admit(app, *, team_id, key_id, rpm, body, chaos, namespace, request_id, service_purpose='interactive', policy_version=None):
+async def admit(app, *, team_id, key_id, rpm, body, chaos, namespace, request_id, service_purpose='interactive',
+                policy_version=None, session_ref=None):
     if app.state.financial_paused or await app.state.redis.get(f"{namespace}:accounting:paused"):
         raise AdmissionRejected(503, "dependency_unavailable", "Financial reconciliation required")
     now = asyncio.get_running_loop().time()
@@ -238,7 +240,7 @@ async def admit(app, *, team_id, key_id, rpm, body, chaos, namespace, request_id
         raise
     return RequestContext(app, team_id, body, routing, request, now + (60 if request.stream else 30),
                           leases, namespace, chaos, global_limit, global_tokens, UUID(request_id), price_as_of,
-                          price_tiers, service_purpose=service_purpose,
+                          price_tiers, session_ref=session_ref, service_purpose=service_purpose,
                           initial_model_id=routing.models[0].candidate.model_id)
 
 
@@ -279,7 +281,7 @@ async def reserve(context, selected):
                               global_period_id=global_period, team_period_id=team_period,
                               tokens=context.request.input_tokens + context.request.output_tokens,
                               amount_inr=charge, price_snapshot=snapshot,
-                              request_id=context.request_id, ordinal=context.attempt_ordinal,
+                              request_id=context.request_id, ordinal=context.attempt_ordinal, session_ref=context.session_ref,
                               global_limit_inr=context.global_limit,
                               global_token_limit=context.global_token_limit)
         # Commit "possibly sent" before network I/O. Crashes can over-reserve, never silently refund.

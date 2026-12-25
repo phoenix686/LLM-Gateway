@@ -17,10 +17,10 @@ The local Day 1 gateway is verified with two real providers. Every public/live a
 | M5 | Guardrails | Locally tested; review pending | Local Presidio and deterministic recognizers, blocked topics, stream sanitization and one bounded schema repair; broad privacy guarantees and public deployment are not claimed. |
 | M6 | Prompt registry and evaluation | Local implementation in progress | Scoped prompt versions and promotion, synthetic datasets, evaluation runs and score approval have local tests; real-provider evaluations and final acceptance remain pending. |
 | M7 | Observability | Local implementation in progress | Metadata-only Redis trace projection and initial tenant-scoped metrics exist; full timing, failure coverage and deployment verification remain pending. |
-| M8 | Refund agent | Planned | Mock orders, gateway-only tool loop and traceable confirmation pending. |
+| M8 | Refund agent | In progress | Synthetic playground and gateway-only tool loop have local mock-provider tests; real-provider and deployment checks remain pending. |
 | E1 | Engineering | In progress | The clone reports hosted Linux CI passed on commit `9d07b4d`; deployment and public verification remain pending. |
-| G1 | Admin UI | Planned | Control plane and UI pending. |
-| G2 | Load testing | Planned | No concurrency or latency benchmark results claimed. |
+| G1 | Admin UI | In progress | Dashboard workflows have local automated tests; visual and deployed review remain pending. |
+| G2 | Load testing | In progress | Source-clone synthetic benchmark documented below; exact gateway-only overhead and real-provider load remain unverified. |
 | G3 | Shadow traffic | Optional / planned | Sampled comparison traffic pending. |
 | B1–B3 | Bonus features | Optional / planned | MCP analytics, A/B assignment and Hindi PII benchmark pending. |
 
@@ -50,6 +50,30 @@ For the optional containerized local services, first migrate the database as abo
 Configure real credentials privately via process environment or the existing ignored .env (see .env.example). The default test-model catalog is used when an explicit provider model is absent. Real smoke scripts require separate approval for new paid scope and RUN_REAL_PROVIDERS=1. They must use synthetic inputs only.
 
 The separate control-plane service can be started locally with `python -m uvicorn apps.control.main:app --host 127.0.0.1 --port 8001 --no-access-log` after applying migrations. Provision an administrator with `python -m scripts.provision_control_admin` using private `CONTROL_ADMIN_LOGIN` and `CONTROL_ADMIN_PASSWORD` environment values; `CONTROL_ADMIN_TEAM_ID` optionally scopes access to one team, and `CONTROL_ADMIN_ROLE` may be `admin` or `viewer`. The password must contain at least 16 characters. The command does not print it. Admin login returns a scoped bearer session; team gateway keys do not grant administrator access. Do not expose this local service publicly without a separate security and deployment review.
+
+Open `/admin` on the control-plane service for the dashboard. Overview, Traces, Prompts, Evaluations and Configuration organize the controls into workspaces; team and time selectors remain available across them. Overview and trace data are scoped to the selected team, while provider health is gateway-wide. Model breakdowns and selectable chart intervals link to filtered traces; hover or use the keyboard to inspect interval counts and error rates. Choose a time range from one hour to 30 days for team metrics and traces. Charts use 24 time buckets of best-effort traces; settled spend is grouped by actual model and attempt creation time, which differs from trace start time and requested model. Lists are paginated in groups of 50. Data refresh is manual.
+
+Administrators can edit team settings and limits, create or revoke keys, create and activate policy versions, manage prompts and versions, and create evaluation datasets, start runs and approve eligible model scores. The policy editor and evaluation form load choices from the existing APIs; only enabled models are listed. The selected team's active policy is shown in Configuration. Prompt variables written as `{{name}}` are automatically declared as required strings of up to 4,096 characters; an advanced JSON schema can override these limits. Global administrators can also create teams, enable or disable models and add versioned model prices. Evaluation runs can incur gateway charges; dataset cases are entered as JSON and must not contain sensitive data. API authorization and confirmation apply to changes. New keys are shown once and cleared on refresh, team change or sign-out. The administrator token stays in browser memory; sign-out attempts server-side revocation and warns if that fails. The dashboard is not a public deployment.
+
+The synthetic refund playground uses separate demo credentials and an interactive team gateway key. After migrating, set `REFUND_DEMO_LOGIN` and a private `REFUND_DEMO_PASSWORD` of at least 16 characters, then run `python -m scripts.provision_refund_demo` once to create a synthetic customer and sample orders. Set `REFUND_GATEWAY_KEY` to a separately provisioned active interactive team key and `GATEWAY_INTERNAL_URL` to the trusted gateway's `/v1/` URL. Start `python -m uvicorn apps.refund_agent.main:app --host 127.0.0.1 --port 8002 --no-access-log` and open `/playground`. Never commit these credentials; the gateway key stays server-side, while the browser receives a separate short-lived demo session token after login.
+
+The playground is synthetic-only and not approved for public deployment. The normal gateway deliberately blocks real-provider dispatch, so local end-to-end testing currently requires the synthetic upstream used by the automated tests. Conversation history is not retained between requests; the user explicitly selects the order, reason and whether to request a proposal. A separate confirm or deny action is required. Sign-out attempts to revoke the session server-side; if that fails, the UI reports that the session will expire automatically. Model text is not proof of a refund; only the structured confirmation result is authoritative.
+
+Selected evaluation runs show finished sample counts and allow administrators to choose a prompt-version/model experiment for score approval. A run's worker indicator is a short-lived Redis heartbeat for that specific team and run: a recent signal does not guarantee progress, and no signal does not prove why the worker is absent. Starting or observing a run never starts the worker; execution still requires the separate explicit run, credential and call-ceiling configuration described below.
+
+Configuration's admin-only usage review lists selected-team uncertain attempts, incomplete settlements and unacknowledged reservation discrepancies. A possible send may still be in progress. Do not retry unknown usage or guess charges. An authorized operator must investigate and independently verify provider records before using the private `scripts.reconcile_finance` workflow. Its `list` command does not necessarily include incomplete settlements, which require investigation; the dashboard never modifies accounting.
+
+In Traces, inspect a session by reference or from a selected trace. The session view joins recorded attempts and ledger charges with confirmed synthetic refunds, not model success. Attempts retain their session reference even if trace projection fails; counts can still be incomplete when a request has neither an attempt nor a recorded trace. The per-refund figure is a session-wide average of known ledger charges, not necessarily the total or a causal cost of each refund. Sessions created before migration 0038 are not automatically associated with a team; playground users must sign in again, and their earlier refund outcomes are not attributed retroactively.
+
+The migration regression test requires `MIGRATION_TEST_DATABASE_URL` to point to a new, empty loopback PostgreSQL database whose name begins `tomato_migration_test_`, and `REDIS_URL` to point to disposable loopback Redis. It applies migrations and leaves synthetic records in that database; never use an existing database.
+
+Global administrators can inspect gateway-wide trace-stream and dead-letter counts in Overview. Drop counters show only reports received by Redis; absent reports do not prove that no traces were lost. Worker group lag can be unavailable. Local synthetic tests cover trace-publisher failure without blocking settlement, pending-message recovery, duplicate projection and bounded dead-letter overflow; these are not a production outage or monitoring audit.
+
+The synthetic refund playground uses separate demo credentials and an interactive team gateway key. After migrating, set `REFUND_DEMO_LOGIN` and a private `REFUND_DEMO_PASSWORD` of at least 16 characters, then run `python -m scripts.provision_refund_demo` once to create a synthetic customer and sample orders. Set `REFUND_GATEWAY_KEY` to a separately provisioned active interactive team key and `GATEWAY_INTERNAL_URL` to the trusted gateway's `/v1/` URL. Start `python -m uvicorn apps.refund_agent.main:app --host 127.0.0.1 --port 8002 --no-access-log` and open `/playground`. Never commit these credentials; the gateway key stays server-side, while the browser receives a separate short-lived demo session token after login.
+
+The playground is synthetic-only and not approved for public deployment. The normal gateway deliberately blocks real-provider dispatch, so local end-to-end testing currently requires the synthetic upstream used by the automated tests. The last 50 displayed messages stay only in the current browser tab until refresh or sign-out; they are not sent as conversation history with subsequent requests. General questions do not require an order; order tools can access only the customer's explicitly selected order, and a refund proposal also requires a reason. The actual order ID stays server-side; the model sees a fixed selection label rather than a synthetic identifier. Only full refunds for eligible damaged or cancelled orders are supported. A separate confirm or deny action is required. Sign-out attempts to revoke the session server-side; if that fails, the UI reports that the session will expire automatically. Model text is not proof of a refund; only the structured confirmation result is authoritative.
+
+Isolated synthetic tests recreate the gateway, control and playground applications against the same database to check persistence of team keys and policies, prompt versions and deployments, evaluation records, and a confirmed refund and session. A separate disposable check also replaced the PostgreSQL container while retaining its named data volume and restarted Redis, then verified the saved records and a synthetic gateway request. This does not verify backup and restore, Redis data retention after container replacement, recovery of live requests, or real-provider behavior.
 
 The local trace projector is `python -m apps.trace_worker.worker`; the evaluation worker is `python -m apps.eval_worker.worker`, with an evaluation-purpose team key in `EVAL_GATEWAY_KEY` and the local gateway URL in `GATEWAY_INTERNAL_URL`. The worker is disabled unless `EVAL_RUN_ENABLED=true` is explicitly set, and it requires a specific `EVAL_RUN_ID` and `EVAL_MAX_CALLS` ceiling. Evaluations can consume provider quota and require explicit approval for paid traffic; normal real-provider gateway requests remain disabled. The included 30-case fixture contains synthetic decision cases, not measured model results. Failed or interrupted cases count in evaluation accuracy denominators; actual model scores require a completed, separately approved run.
 
@@ -110,3 +134,59 @@ $env:LOCAL_EMBEDDING_PATH = (Resolve-Path '.codex-deps/models/all-MiniLM-L6-v2')
 ```
 
 The model directory is not bundled into the container image; mount it read-only and set `LOCAL_EMBEDDING_PATH` inside the container if cache use is required.
+
+The following benchmark was reported by the source clone; it was not rerun during this integration.
+
+## Synthetic 50-client stream benchmark
+
+On 25 December 2026, a Windows 11 host (Intel Core Ultra 7 165H, 22 logical CPUs, 31.43 GiB RAM, Python 3.11.14) ran the uncommitted code based on `db830ad`. The gateway and 50 loopback TCP clients shared one process; PostgreSQL and Redis ran in disposable local Docker containers. The provider was an in-process deterministic SSE stub, not a networked or real provider. Each response had four 10 ms-delayed chunks totaling 1,188 characters. Presidio and the local MiniLM embedding model were enabled. A dedicated team had RPM 5,000 and team/provider concurrency 64. After warm-up, each scenario ran three groups of 50 simultaneous clients. Forced fallback used the synthetic chaos hook and bypassed the cache.
+
+| Scenario | Run | Residual p50 / p95 (ms) | End-to-end p50 / p95 (ms) | First content p50 / p95 (ms) | Requests/s |
+|---|---:|---:|---:|---:|---:|
+| Cache miss | 1 | 9,813 / 12,281 | 9,979 / 12,482 | 4,918 / 11,656 | 3.95 |
+| Cache miss | 2 | 9,703 / 13,798 | 10,146 / 14,446 | 5,211 / 12,115 | 3.41 |
+| Cache miss | 3 | 9,578 / 13,703 | 9,823 / 14,113 | 5,113 / 11,589 | 3.49 |
+| Exact hit | 1 | 4,937 / 6,969 | 5,276 / 7,313 | 5,271 / 7,307 | 6.68 |
+| Exact hit | 2 | 4,765 / 6,563 | 5,426 / 7,383 | 5,423 / 7,380 | 6.55 |
+| Exact hit | 3 | 5,031 / 6,656 | 5,454 / 7,495 | 5,450 / 7,488 | 6.50 |
+| Forced fallback | 1 | 6,750 / 7,625 | 7,168 / 8,425 | 4,782 / 6,687 | 5.79 |
+| Forced fallback | 2 | 6,468 / 7,719 | 7,251 / 8,738 | 4,878 / 6,885 | 5.59 |
+| Forced fallback | 3 | 7,015 / 8,188 | 7,397 / 8,762 | 5,244 / 7,152 | 5.59 |
+
+This repeat completed 450/450 streams with the expected output size and 450 matching traces. The process averaged 1.27–1.41 CPU cores per run; sampled peak working set was 662–674 MiB, including the load generator and models but excluding database and Redis resources. Peak CPU and peak database/Redis resource use were not measured. These are local observations, not deployment capacity. An earlier nine-run measurement had one unexplained client `ReadError` in the third fallback run (449/450 streams completed); the repeat did not reproduce it. Both sets of per-request client and trace/stage records are retained in `benchmarks/`.
+
+Residual is request elapsed time minus instrumented upstream waits, calculated per request. It includes local scheduling, network/backpressure and contention from the colocated load generator, and is not an independently validated gateway-only critical-path measurement. Its p95 is far above the 50 ms target; the target cannot be declared met or definitively assessed from this proxy. In the repeat, miss-path `stream_prefetch` stage p95 was 8,641–8,672 ms and `privacy_input` p95 was 1,547–2,110 ms; these stages can overlap waits and are not isolated CPU timings. Further profiling and independent gateway critical-path measurement are needed. Real-provider load testing requires separate approval.
+
+The benchmark was subsequently repeated with a **separate client process** on the same host, eliminating shared event-loop contention. The gateway still used an in-process delayed provider stub and the same privacy/cache configuration:
+
+| Scenario | Run | Residual p50 / p95 (ms) | End-to-end p50 / p95 (ms) | First content p50 / p95 (ms) | Requests/s |
+|---|---:|---:|---:|---:|---:|
+| Cache miss | 1 | 9,563 / 11,734 | 9,593 / 11,806 | 4,341 / 11,357 | 4.18 |
+| Cache miss | 2 | 9,047 / 10,892 | 9,100 / 10,952 | 3,701 / 10,536 | 4.47 |
+| Cache miss | 3 | 8,641 / 10,406 | 8,665 / 10,440 | 3,991 / 10,044 | 4.69 |
+| Exact hit | 1 | 3,828 / 5,109 | 3,864 / 5,156 | 3,863 / 5,154 | 9.22 |
+| Exact hit | 2 | 3,969 / 5,469 | 3,995 / 5,504 | 3,994 / 5,503 | 8.85 |
+| Exact hit | 3 | 4,156 / 5,953 | 4,185 / 5,987 | 4,184 / 5,985 | 8.09 |
+| Forced fallback | 1 | 4,688 / 6,515 | 4,735 / 6,557 | 3,058 / 5,957 | 7.45 |
+| Forced fallback | 2 | 3,922 / 5,532 | 3,946 / 5,603 | 2,436 / 5,091 | 8.68 |
+| Forced fallback | 3 | 4,110 / 5,891 | 4,152 / 5,941 | 2,797 / 5,299 | 8.17 |
+
+All 450 streams completed with exact expected content and matching traces. Gateway CPU averaged 1.26–1.39 cores per run; sampled peak was 2.0 cores and 686 MiB. Client CPU averaged 0.02–0.05 cores per run; client peak CPU was not reliably captured. Sampled PostgreSQL and Redis peaks were 65.63 MiB / 3.94% CPU and 8.40 MiB / 3.48% CPU respectively; infrequent sampling can miss peaks. Miss-path `privacy_input` p95 was 1,906–2,140 ms and `stream_prefetch` p95 was 7,547–8,718 ms. These stage timings include waits and overlap; they do not prove a specific CPU bottleneck. Residual still includes gateway-side scheduling and downstream backpressure, while ingress before the middleware is excluded, so exact gateway-only acceptance remains unverified. A first separated-process measurement also recorded 450 complete streams, but its wrapper did not capture the exit status; both sets and sampled resources are retained in `benchmarks/`.
+
+An experimental repeat used one privacy worker instead of the normal two, without disabling scanning. All 450 streams had the expected content; residual p95 was 8,297–8,515 ms for misses, 3,422–3,704 ms for hits and 4,079–4,781 ms for fallback. This was faster on this host and synthetic workload, but the residual remained far above the 50 ms target. It does not establish a safe general-purpose worker setting; the production default remains unchanged. The per-request evidence is `benchmarks/streaming-privacy-one-worker.json.gz`.
+
+To reproduce the separated-client run on Windows, use **new disposable loopback-only** PostgreSQL and Redis instances, install the locked dependencies and provision the local embedding model. This script creates a test team and deletes that team's cache entries; never point it at a shared or production database. After setting the disposable connection URLs:
+
+```powershell
+$env:DATABASE_URL = 'postgresql+asyncpg://postgres:<disposable-password>@127.0.0.1:<port>/<disposable-db>'
+$env:REDIS_URL = 'redis://127.0.0.1:<port>/0'
+$env:LOCAL_EMBEDDING_PATH = (Resolve-Path '.codex-deps\models\all-MiniLM-L6-v2').Path
+$env:HF_HUB_OFFLINE = '1'
+$env:SYNTHETIC_BENCHMARK_CONFIRM = 'disposable-only'
+$env:SYNTHETIC_BENCHMARK_OUTPUT = '<output-json-path>'
+.venv-verify\Scripts\python.exe -m alembic upgrade head
+.venv-verify\Scripts\python.exe -m scripts.configure_catalog --fx-inr-per-usd 92.3532 --fx-source 'RBI FBIL 21 December 2026 13:00 IST https://www.rbi.org.in/' --fx-version 1 --price-version 2 --effective-at '2026-12-21T07:30:00+00:00' --apply
+.venv-verify\Scripts\python.exe -m scripts.benchmark_streaming
+```
+
+For the one-worker comparison only, set `SYNTHETIC_BENCHMARK_PRIVACY_WORKERS=1` before the benchmark command. This affects the synthetic benchmark application only, not the normal gateway.

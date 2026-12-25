@@ -13,7 +13,7 @@ from sqlalchemy import text
 from apps.control.evaluations import EvaluationNotFound, create_dataset, create_run
 from apps.control.auth import password_hash, session_digest
 from apps.control.main import create_app as create_control
-from apps.eval_worker.worker import authenticate_worker, claim_case, evaluation_payload, finish_case, main, recover_interrupted, run_one
+from apps.eval_worker.worker import authenticate_worker, claim_case, evaluation_payload, finish_case, main, recover_interrupted, run_one, worker_heartbeat
 from apps.gateway.catalog import resolve_routing
 from apps.gateway.keys import issue_key, key_digest
 from apps.gateway.main import create_app
@@ -28,6 +28,21 @@ async def test_worker_disabled_by_default_without_credentials(monkeypatch, capsy
     monkeypatch.delenv('EVAL_GATEWAY_KEY', raising=False)
     await main()
     assert capsys.readouterr().out.strip() == 'Evaluation worker is disabled'
+
+
+async def test_worker_heartbeat_is_scoped_and_stops_on_exit():
+    team, run = uuid4(), uuid4()
+    published = asyncio.Event()
+    calls = []
+
+    class Queue:
+        async def set(self, key, value, *, ex):
+            calls.append((key, value, ex))
+            published.set()
+
+    async with worker_heartbeat(Queue(), team, run):
+        await asyncio.wait_for(published.wait(), timeout=1)
+    assert calls == [(f'tomato:eval:worker:{team}:{run}', 'seen', 20)]
 
 
 async def test_enabled_worker_requires_explicit_run_and_call_ceiling(monkeypatch):
@@ -247,6 +262,20 @@ async def test_thirty_case_matrix_records_all_results_and_failures(monkeypatch):
         pytest.skip('isolated PostgreSQL and Redis required')
     monkeypatch.setenv('ENABLE_EVAL_HOOKS', 'true')
     calls = []
+    gateway_errors = []
+
+    class ObservedGateway(httpx.ASGITransport):
+        async def handle_async_request(self, request):
+            response = await super().handle_async_request(request)
+            if response.status_code != 200:
+                body = await response.aread()
+                try:
+                    code = json.loads(body).get('error', {}).get('code')
+                except (ValueError, AttributeError):
+                    code = None
+                gateway_errors.append((response.status_code, code))
+            return response
+
     def handler(request):
         calls.append(request.url.host)
         answer = '{"decision":"eligible"}'
@@ -304,10 +333,11 @@ async def test_thirty_case_matrix_records_all_results_and_failures(monkeypatch):
         await harness.verify_run(app.state.engine, team, run, Decimal('1000'), Decimal('1000'))
         with pytest.raises(ValueError):
             await harness.verify_run(app.state.engine, team, run, Decimal('0.01'), Decimal('0.01'))
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test/v1/') as client:
+        async with httpx.AsyncClient(transport=ObservedGateway(app=app), base_url='http://test/v1/') as client:
             for _ in range(120):
                 assert await run_one(app.state.engine, client, service, team, run_id=run)
             assert not await run_one(app.state.engine, client, service, team, run_id=run)
+        assert len(calls) == 120, gateway_errors
         async with app.state.engine.connect() as conn:
             rows = (await conn.execute(text('''SELECT model_id,prompt_version_id,count(*) AS total,
                 count(*) FILTER (WHERE score->>'correct'='true') AS correct
@@ -315,7 +345,6 @@ async def test_thirty_case_matrix_records_all_results_and_failures(monkeypatch):
                 {'id': run})).mappings().all()
             assert len(rows) == 4
             assert all(row['total'] == 30 and row['correct'] == 3 for row in rows)
-        assert len(calls) == 120
         async with control.router.lifespan_context(control):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=control), base_url='http://control') as admin:
                 report = await admin.get(f'/api/admin/eval/runs/{run}', headers=headers)

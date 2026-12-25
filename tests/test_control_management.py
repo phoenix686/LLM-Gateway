@@ -49,7 +49,11 @@ async def test_team_key_model_and_budget_controls_reach_gateway(monkeypatch, rel
                 json={'name': 'synthetic-team', 'primary_model_id': model, 'allowed_models': [model]})
             assert created.status_code == 200
             team = created.json()['id']
-            assert (await admin.get('/api/admin/teams/' + team, headers=headers)).status_code == 200
+            team_response = await admin.get('/api/admin/teams/' + team, headers=headers)
+            assert team_response.status_code == 200
+            assert team_response.json()['active_policy_version'] == 1
+            assert team_response.json()['active_policy_strategy'] == 'cheapest'
+            assert team_response.json()['active_policy_primary_model'] == model
             assert (await admin.get('/api/admin/models/' + model, headers=headers)).status_code == 200
             updated_model = await admin.patch('/api/admin/models/' + model, headers=headers,
                 json={'price': {'input_token_ceiling': 131072, 'input_usd_per_million': '0.1',
@@ -85,6 +89,10 @@ async def test_team_key_model_and_budget_controls_reach_gateway(monkeypatch, rel
             in_flight = asyncio.create_task(client.post('/v1/chat/completions', json=racing_payload, headers=gateway_headers))
             await asyncio.wait_for(entered.wait(), timeout=10)
             assert (await admin.post(f'/api/admin/teams/{team}/policies/2/activate', headers=headers)).status_code == 200
+            active_policy = (await admin.get('/api/admin/teams/' + team, headers=headers)).json()
+            assert active_policy['active_policy_version'] == 2
+            assert active_policy['active_policy_strategy'] == 'fastest'
+            assert active_policy['active_policy_primary_model'] == model
             release.set()
             old_policy_response = await in_flight
             gateway.state.privacy_pool.run = original_run

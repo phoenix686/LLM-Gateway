@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tomato control plane</title>
+  <link rel="stylesheet" href="/admin-assets/style.css">
+  <script src="/admin-assets/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/admin" aria-label="Tomato control plane home">
+      <span class="brand-mark" aria-hidden="true"><span></span></span>
+      <span>tomato<span class="brand-divider"></span><small>CONTROL PLANE</small></span>
+    </a>
+    <span class="workspace-label"><span class="workspace-dot"></span> LOCAL WORKSPACE</span>
+  </header>
+  <main>
+    <p id="notice" role="status" aria-live="polite"></p><p id="action-status" role="status" aria-live="polite"></p>
+    <section id="login-panel" class="auth-shell">
+      <div class="auth-intro">
+        <h1>Clarity for every <span>conversation.</span></h1>
+        <p>One place to understand your gateway, explore traces, and keep your teams moving.</p>
+        <div class="auth-note"><span class="note-icon" aria-hidden="true">↗</span><span>Visibility, without the noise.<small>Operations · Evaluation · Observability</small></span></div>
+      </div>
+      <div class="auth-card">
+        <p class="eyebrow muted-eyebrow">WELCOME BACK</p>
+        <h2>Sign in to Tomato</h2>
+        <p class="auth-description">Use your control-plane credentials to continue.</p>
+        <form id="login-form" class="login-form">
+          <label for="login">Login</label>
+          <input id="login" autocomplete="username" required maxlength="128" placeholder="Your login">
+          <label for="password">Password</label>
+          <input id="password" type="password" autocomplete="current-password" required maxlength="256" placeholder="Your password">
+          <button type="submit" class="button-primary">Sign in <span aria-hidden="true">→</span></button>
+        </form>
+        <p class="auth-footnote">Access is scoped to your account.</p>
+      </div>
+    </section>
+    <div id="dashboard" hidden>
+      <div class="dashboard-heading">
+        <div><p class="eyebrow muted-eyebrow">WORKSPACE</p><h1>Gateway operations<span class="heading-dot">.</span></h1><p>Usage, traces and configuration for your team.</p></div>
+        <div class="heading-actions"><span id="refresh-status" class="refresh-status" role="status">Not refreshed yet</span><button id="refresh" type="button" class="button-secondary"><span aria-hidden="true">↻</span> Refresh</button><button id="sign-out" type="button" class="button-secondary">Sign out</button></div>
+      </div>
+      <div class="scope-bar">
+        <div class="scope-title"><span class="scope-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3"/><path d="M3 19v-1a6 6 0 0 1 12 0v1H3zm12-13a3 3 0 0 1 0 6m2 2a5 5 0 0 1 4 5h-3"/></svg></span><div><strong>Team scope</strong><small>Team data is filtered to the selected team · <span id="access-label"></span></small></div></div>
+        <div class="scope-controls">
+          <label for="team" class="visually-hidden">Team</label><select id="team"></select>
+          <div class="team-pagination"><button id="team-previous" type="button" aria-label="Previous teams">‹</button><span id="team-page"></span><button id="team-next" type="button" aria-label="Next teams">›</button></div>
+          <label for="time-range" class="visually-hidden">Time range</label>
+          <select id="time-range" aria-label="Time range"><option value="1">Last hour</option><option value="24" selected>Last 24 hours</option><option value="168">Last 7 days</option><option value="720">Last 30 days</option></select>
+        </div>
+      </div>
+      <div class="dashboard-layout">
+      <nav id="section-nav" class="section-nav" aria-label="Dashboard workspaces">
+        <a href="#overview" aria-current="page">Overview</a><a href="#traces-section">Traces</a><a href="#prompts-section">Prompts</a><a href="#evaluations-section">Evaluations</a><a href="#configuration">Configuration</a>
+      </nav>
+      <div class="workspace-content">
+      <section id="overview" class="overview-section">
+        <div class="section-heading"><div><p class="eyebrow muted-eyebrow">THE BIG PICTURE</p><h2>Overview</h2></div><span id="time-label" class="time-pill"><span></span> Last 24 hours</span></div>
+        <div id="metrics" class="metric-grid" aria-live="polite"></div>
+        <div class="analytics-grid">
+          <section class="analytics-card"><div class="analytics-heading"><div><h3>Requests over time</h3><p>Request volume in the selected window</p></div></div><div id="requests-chart" class="chart-body">Select a team.</div></section>
+          <section class="analytics-card"><div class="analytics-heading"><div><h3>Error rate</h3><p>Share of observed requests</p></div></div><div id="errors-chart" class="chart-body">Select a team.</div></section>
+        </div>
+        <div class="analytics-grid analytics-secondary">
+          <section class="analytics-card"><div class="analytics-heading"><div><h3>Models at a glance</h3><p>Requests by requested model · top 50</p></div></div><div id="model-breakdown">Select a team.</div><details class="disclosure model-spend"><summary>Settled spend by actual model</summary><p class="data-caption">Charges are grouped by actual model and attempt creation time, which can differ from requested models and trace start times.</p><div id="model-spend">Select a team.</div></details></section>
+          <section class="analytics-card"><div class="analytics-heading"><div><h3>Gateway health</h3><p>Selected team and time window</p></div></div><div id="gateway-health">Select a team.</div><details class="disclosure provider-health"><summary>Provider health (gateway-wide)</summary><div id="provider-health">Select a team.</div></details><details id="trace-health-panel" class="disclosure" hidden><summary>Trace pipeline (gateway-wide)</summary><div id="trace-health"></div></details></section>
+        </div>
+        <p class="data-caption">Spend reflects settled ledger charges. Trace delivery is best effort; time bases differ.</p>
+        <details class="disclosure"><summary>View all metrics</summary><div id="metrics-raw"></div></details>
+      </section>
+      <div id="configuration" class="content-grid" hidden>
+        <nav class="config-nav" aria-label="Configuration sections"><a href="#teams-section">Team</a><a href="#keys-section">API keys</a><a href="#policies-section">Policies</a><a href="#catalog-section">Models</a></nav>
+        <section id="teams-section" class="panel panel-wide">
+          <div class="panel-heading"><div><p class="eyebrow muted-eyebrow">CONFIGURATION</p><h2>Teams &amp; policies</h2><p>Limits and routing for your selected team.</p></div><div id="team-status" class="team-status" role="status"></div></div>
+          <div id="team-details"></div><details class="disclosure team-disclosure"><summary>View team details</summary><div id="team-raw"></div></details>
+          <form id="limits-form" class="limits-form" hidden>
+            <div class="subheading"><div><h3>Update team limits</h3><p>Leave fields blank to keep their current values.</p></div></div>
+            <div class="limit-fields">
+              <label>Requests / minute <input id="limit-rpm" type="number" min="0" max="100000" step="1" placeholder="Unchanged"></label>
+              <label>Monthly budget (INR) <input id="limit-budget" type="number" min="0" max="1000000" step="0.000000001" placeholder="Unchanged"></label>
+              <label>Monthly tokens <input id="limit-tokens" type="number" min="0" max="1000000000" step="1" placeholder="Unchanged"></label>
+            </div>
+            <button id="limits-submit" type="submit" class="button-primary button-small">Update limits <span aria-hidden="true">→</span></button>
+            <p id="limits-status" role="status" aria-live="polite"></p>
+          </form>
+          <details id="team-edit" class="action-disclosure" hidden><summary>Edit team</summary><form id="team-edit-form" class="action-form"><label>New name (optional)<input id="team-edit-name" maxlength="128"></label><label>Team status<select id="team-edit-enabled"><option value="">Unchanged</option><option value="true">Enabled</option><option value="false">Disabled</option></select></label><p class="form-note">Disabling a team can stop requests that use its keys.</p><button class="button-primary" type="submit">Save team changes</button></form></details>
+          <details id="team-create" class="action-disclosure" hidden><summary>Create team</summary><form id="team-create-form" class="action-form">
+            <label>Team name<input id="new-team-name" maxlength="128" required></label>
+            <label>Primary model ID<input id="new-team-primary" maxlength="128" required></label>
+            <label>Allowed model IDs <small>Comma-separated; include the primary model.</small><input id="new-team-models" required></label>
+            <label>Requests / minute<input id="new-team-rpm" type="number" min="0" max="100000" value="60" required></label>
+            <label>Monthly budget (INR)<input id="new-team-budget" type="number" min="0" max="1000000" step="0.000000001" value="100" required></label>
+            <label>Monthly tokens<input id="new-team-tokens" type="number" min="0" max="1000000000" value="1000000" required></label>
+            <button type="submit" class="button-primary">Create team</button>
+          </form></details>
+        </section>
+        <section id="keys-section" class="panel panel-wide">
+          <div class="panel-heading"><div><p class="eyebrow muted-eyebrow">ACCESS</p><h2>API keys</h2><p>Credentials scoped to the selected team.</p></div><span class="panel-icon" aria-hidden="true"><svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><circle cx="14" cy="14" r="7"/><path d="M19 19l14 14m-5-5 3-3m-7-1 3-3"/></svg></span></div>
+          <form id="key-form" class="inline-action" hidden><label>Purpose <select id="key-purpose"><option value="interactive">Interactive</option><option value="evaluation">Evaluation</option><option value="shadow">Shadow</option></select></label><label>Key RPM limit (optional)<input id="key-rpm" type="number" min="0" max="100000" step="1" placeholder="Team default"></label><button id="key-submit" type="submit" class="button-primary">Create key</button></form>
+          <p id="key-status" class="inline-status" role="status" aria-live="polite"></p><div id="key-result" role="status" aria-live="polite"></div><div id="keys"></div>
+        </section>
+        <section id="policies-section" class="panel panel-wide">
+          <div class="panel-heading"><div><p class="eyebrow muted-eyebrow">ROUTING</p><h2>Policies</h2><p>Versioned routing and model access for this team.</p></div><span class="panel-icon" aria-hidden="true"><svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M8 11h24M8 20h24M8 29h24"/><circle cx="16" cy="11" r="3" fill="#eef5ee"/><circle cx="25" cy="20" r="3" fill="#eef5ee"/><circle cx="14" cy="29" r="3" fill="#eef5ee"/></svg></span></div>
+          <p id="active-policy-summary" class="active-policy" role="status">Select a team to see its active policy.</p>
+          <details id="policy-create" class="action-disclosure" hidden><summary>Create policy version</summary><form id="policy-create-form" class="action-form">
+            <p class="form-note">A new version is inactive until you activate it. Specify the full configuration; omitted settings use the defaults shown.</p>
+            <p id="policy-options-status" class="form-note" role="status"></p>
+            <label>Strategy<select id="policy-strategy"><option value="cheapest">Cheapest</option><option value="fastest">Fastest</option><option value="best_quality">Best quality</option></select></label>
+            <label>Primary model<select id="policy-primary" required><option value="">Select a model</option></select></label>
+            <label>Allowed models <small>Include the primary model. Hold Ctrl (Windows) or Command (Mac) to select multiple.</small><select id="policy-models" multiple size="5" required></select></label>
+            <label>Blocked topics <small>Comma-separated; leave empty for none.</small><input id="policy-topics"></label>
+            <label class="check-label"><input id="policy-fallback" type="checkbox" checked> Allow fallbacks</label>
+            <label class="check-label"><input id="policy-cache" type="checkbox"> Enable cache</label>
+            <label>Cache similarity threshold<input id="policy-threshold" type="number" min="0" max="1" step="0.001" value="0.950" required></label>
+            <label>Cache TTL (seconds)<input id="policy-ttl" type="number" min="1" max="86400" step="1" value="3600" required></label>
+            <label>Quality task (optional)<input id="policy-task" maxlength="128"></label>
+            <label>Quality prompt version ID (optional)<input id="policy-prompt"></label>
+            <button type="submit" class="button-primary">Create inactive version</button>
+          </form></details>
+          <div id="policies"></div>
+        </section>
+        <section id="catalog-section" class="panel">
+          <div class="panel-heading"><div><p class="eyebrow muted-eyebrow">AVAILABLE MODELS</p><h2>Model catalog</h2><p>Models configured for the gateway.</p></div><span class="panel-icon" aria-hidden="true"><svg viewBox="0 0 40 40" fill="currentColor"><rect x="5" y="6" width="13" height="13" rx="4"/><rect x="22" y="6" width="13" height="13" rx="4"/><rect x="5" y="23" width="13" height="13" rx="4"/><rect x="22" y="23" width="13" height="13" rx="4"/></svg></span></div>
+          <details id="model-price" class="action-disclosure" hidden><summary>Add model price version</summary><form id="model-price-form" class="action-form"><p class="form-note">Prices are USD per million tokens. Verify the source and effective time before saving.</p><label>Model ID<input id="price-model" maxlength="128" required></label><label>Input token ceiling<input id="price-ceiling" type="number" min="1" max="1000000000" step="1" required></label><label>Input price (USD / million)<input id="price-input" type="number" min="0" max="1000000" step="0.000000001" required></label><label>Output price (USD / million)<input id="price-output" type="number" min="0" max="1000000" step="0.000000001" required></label><label>Cache read price (optional)<input id="price-cache-read" type="number" min="0" max="1000000" step="0.000000001"></label><label>Cache write 5m price (optional)<input id="price-cache-5m" type="number" min="0" max="1000000" step="0.000000001"></label><label>Cache write 1h price (optional)<input id="price-cache-1h" type="number" min="0" max="1000000" step="0.000000001"></label><label>Price source<input id="price-source" maxlength="512" required></label><label>Effective time (local)<input id="price-effective" type="datetime-local" required></label><button class="button-primary" type="submit">Add price version</button></form></details>
+          <div id="models"></div>
+          <details id="usage-review" class="action-disclosure" hidden><summary>Usage needing review</summary><div class="review-guidance"><p><strong>Operator guidance</strong> · This notice is informational; check the list below for items needing review.</p><p>Possible sends may still be in progress. An authorized operator must verify unknown charges and unresolved discrepancies against provider records. Do not retry requests or guess amounts.</p><p>On a private operator host, <code>python -m scripts.reconcile_finance list</code> lists uncertain attempts and discrepancies, but may not list missing settlements. Escalate missing settlements for investigation. Review the script's help before recording an independently verified decision. This view does not change accounting.</p></div><div id="usage-review-data"></div></details>
+        </section>
+      </div>
+        <section id="prompts-section" class="panel" hidden>
+          <div class="panel-heading"><div><p class="eyebrow muted-eyebrow">PROMPT LIBRARY</p><h2>Prompts</h2><p>Explore your team’s prompt versions.</p></div><span class="panel-icon" aria-hidden="true"><svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 8h24a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4H20l-7 5v-5H8a4 4 0 0 1-4-4V12a4 4 0 0 1 4-4z"/><path d="M11 16h18M11 22h12"/></svg></span></div>
+          <details id="prompt-create" class="action-disclosure" hidden><summary>Create prompt</summary><form id="prompt-create-form" class="action-form"><label>Prompt name<input id="new-prompt-name" maxlength="128" required></label><button class="button-primary" type="submit">Create prompt</button></form></details>
+          <div id="prompts"></div><div class="subheading"><h3>Selected prompt versions</h3><p id="selected-prompt-label">Select a prompt.</p></div>
+          <details id="version-create" class="action-disclosure" hidden><summary>Create version</summary><form id="version-create-form" class="action-form"><p class="form-note">Saving creates an immutable version; it does not run a model. Use <code>{{variable}}</code> for values supplied when the prompt runs.</p><label>Prompt content<textarea id="version-content" maxlength="32768" placeholder="For example: Summarize {{topic}}" required></textarea></label><p id="version-variables" class="form-note" role="status">No variables detected.</p><p class="form-note">Detected variables are required strings, up to 4,096 characters each.</p><details class="schema-example"><summary>Advanced: custom variable schema</summary><label class="check-label"><input id="version-custom-schema" type="checkbox"> Use a custom JSON schema</label><label>Variables JSON schema<textarea id="version-schema">{"type":"object","properties":{},"required":[],"additionalProperties":false}</textarea></label><p class="form-note">Example for <code>{{topic}}</code>:</p><pre>{"type":"object","properties":{"topic":{"type":"string","maxLength":256}},"required":["topic"],"additionalProperties":false}</pre></details><button class="button-primary" type="submit">Create version</button></form></details>
+          <div id="prompt-details" class="detail-block"></div><div id="prompt-version-detail" class="detail-block"></div>
+          <form id="promotion-form" class="inline-action" hidden><label>Promotion label<input id="promotion-label" value="production" maxlength="64" required></label><button class="button-secondary" type="submit">Promote selected version</button><button id="version-use-a" class="button-secondary" type="button">Use as evaluation prompt 1</button><button id="version-use-b" class="button-secondary" type="button">Use as evaluation prompt 2</button></form>
+        </section>
+        <section id="evaluations-section" class="panel panel-wide" hidden>
+          <div class="panel-heading"><div><p class="eyebrow muted-eyebrow">MEASURE &amp; IMPROVE</p><h2>Evaluation runs</h2><p>Inspect run status and individual results.</p></div><span class="panel-icon" aria-hidden="true"><svg viewBox="0 0 40 40" fill="currentColor"><rect x="5" y="22" width="8" height="13" rx="3"/><rect x="16" y="14" width="8" height="21" rx="3"/><rect x="27" y="6" width="8" height="29" rx="3"/></svg></span></div>
+          <details id="dataset-create" class="action-disclosure" hidden><summary>Create dataset</summary><form id="dataset-create-form" class="action-form"><label>Dataset name<input id="dataset-name" maxlength="128" required></label><p class="form-note">Add synthetic cases one at a time. Expected output must match exactly. For multiple variables, multiple output fields or nested values, use advanced JSON.</p><label>Case category<input id="case-category" maxlength="64" placeholder="example"></label><label>Input message<textarea id="case-message" maxlength="4096"></textarea></label><label>Prompt variable name (optional)<input id="case-variable-name" maxlength="64"></label><label>Prompt variable value (optional)<input id="case-variable-value"></label><label>Expected output field (optional)<input id="case-expected-key" maxlength="128"></label><label>Expected value type<select id="case-expected-type"><option value="string">Text</option><option value="number">Number</option><option value="boolean">True or false</option><option value="null">Null</option></select></label><label>Expected value<input id="case-expected-value"></label><div><button id="case-add" type="button">Add case</button> <button id="case-remove" type="button">Remove last case</button></div><p id="case-status" role="status" aria-live="polite">No cases added.</p><ul id="case-list" aria-label="Added cases"></ul><details class="disclosure"><summary>Advanced cases JSON</summary><label>Cases JSON <small>Array of category, input and expected objects. Use non-sensitive data.</small><textarea id="dataset-cases" placeholder='[{"category":"example","input":{"message":"Example","variables":{}},"expected":{}}]'></textarea></label></details><button class="button-primary" type="submit">Create dataset</button></form></details>
+          <details id="run-create" class="action-disclosure" hidden><summary>Create evaluation run</summary><form id="run-create-form" class="action-form"><p class="cost-notice"><strong>Gateway charges may apply.</strong> Each dataset case runs all four combinations of two different prompt versions and two different models. Creating a run does not start the separately configured worker.</p><p id="run-options-status" class="form-note" role="status"></p><label>Dataset<select id="run-dataset" required><option value="">Select a dataset</option></select></label><label>First prompt<select id="run-template-a" required><option value="">Select a prompt</option></select></label><label>First version<select id="run-prompt-a" required><option value="">Select a prompt first</option></select><small id="run-version-a-status" role="status"></small></label><label>Second prompt<select id="run-template-b" required><option value="">Select a prompt</option></select></label><label>Second version<select id="run-prompt-b" required><option value="">Select a prompt first</option></select><small id="run-version-b-status" role="status"></small></label><label>First model<select id="run-model-a" required><option value="">Select a model</option></select></label><label>Second model<select id="run-model-b" required><option value="">Select a model</option></select></label><button class="button-primary" type="submit">Create run</button></form></details>
+          <div class="subheading"><h3>Datasets</h3></div><div id="datasets"></div><div class="subheading"><h3>Runs</h3></div><div id="runs"></div><div class="subheading"><h3>Selected run</h3></div><div id="run-details" class="detail-block"></div>
+          <details id="score-approve" class="action-disclosure" hidden><summary>Approve model score</summary><form id="score-approve-form" class="action-form"><p class="form-note">The task must match the dataset name. Only eligible, finished results can be approved.</p><label>Task / dataset name<input id="score-task" maxlength="128" required></label><label>Experiment<select id="score-experiment" required><option value="">Select a prompt version and model</option></select></label><button class="button-primary" type="submit">Approve score</button></form></details>
+          <div class="subheading"><h3>Results</h3></div><div id="run-results"></div>
+        </section>
+        <section id="traces-section" class="panel panel-full" hidden>
+          <div class="panel-heading"><div><p class="eyebrow muted-eyebrow">REQUEST ACTIVITY</p><h2>Traces</h2><p>Follow requests and inspect their details.</p></div><span class="panel-icon" aria-hidden="true"><svg viewBox="0 0 40 40"><path d="M7 11h15a5 5 0 0 1 5 5v8a5 5 0 0 0 5 5h1" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round"/><circle cx="8" cy="11" r="5" fill="currentColor"/><circle cx="32" cy="29" r="5" fill="currentColor"/></svg></span></div>
+          <form id="trace-filters" class="trace-filters">
+            <label>HTTP status<input id="trace-status" type="number" min="100" max="599" placeholder="All statuses"></label>
+            <label>Provider<select id="trace-provider"><option value="">All providers</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option></select></label>
+            <label>Cache<select id="trace-cache"><option value="">All cache states</option><option value="miss">Miss</option><option value="exact">Exact hit</option><option value="semantic">Semantic hit</option><option value="bypass">Bypass</option></select></label>
+            <label>Requested model<input id="trace-model" maxlength="128" placeholder="All models"></label>
+            <label>Session reference<input id="trace-session" minlength="64" maxlength="64" pattern="[a-f0-9]{64}" title="Use a 64-character lowercase hexadecimal session reference" placeholder="All sessions"></label>
+            <button type="submit" class="button-secondary">Apply filters</button>
+            <button type="button" id="session-open" class="button-secondary">Inspect session</button>
+          </form>
+          <div id="trace-window" class="trace-window" hidden><span id="trace-window-label"></span><button id="trace-window-clear" type="button" class="button-quiet">Clear interval</button></div>
+          <section id="session-view" class="detail-block" hidden aria-label="Session details"><h3>Session details</h3><div id="session-summary"></div><h4>Recorded provider attempts</h4><div id="session-attempts"></div></section>
+          <div class="trace-layout"><div id="traces"></div><aside class="trace-inspector" aria-label="Selected trace"><h3>Selected trace</h3><div id="trace-details" class="detail-block"></div></aside></div>
+        </section>
+      </div>
+      </div>
+      <footer class="dashboard-footer"><span>tomato <span class="footer-divider">/</span> control plane</span><span>Showing 50 records per page</span></footer>
+    </div>
+  </main>
+</body>
+</html>

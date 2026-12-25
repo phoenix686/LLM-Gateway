@@ -75,6 +75,19 @@ async def test_admin_prompt_lifecycle_and_access():
             second = await client.post(f'/api/admin/prompts/{prompt}/versions', headers=headers,
                 json={'content': 'Review {{item}}', 'variables_schema': schema})
             assert second.status_code == 200
+            no_variables = {'type': 'object', 'properties': {}, 'required': [], 'additionalProperties': False}
+            third = await client.post(f'/api/admin/prompts/{prompt}/versions', headers=headers,
+                json={'content': 'Review this request', 'variables_schema': no_variables})
+            assert third.status_code == 200 and third.json()['version'] == 3
+            saved = await client.get(f'/api/admin/prompts/{prompt}/versions/3', headers=headers)
+            assert saved.status_code == 200 and saved.json()['variables_schema'] == no_variables
+            inferred = {'type': 'object', 'properties': {'topic': {'type': 'string', 'maxLength': 4096}},
+                        'required': ['topic'], 'additionalProperties': False}
+            fourth = await client.post(f'/api/admin/prompts/{prompt}/versions', headers=headers,
+                json={'content': 'Summarize {{topic}} about {{topic}}', 'variables_schema': inferred})
+            assert fourth.status_code == 200 and fourth.json()['version'] == 4
+            saved_inferred = await client.get(f'/api/admin/prompts/{prompt}/versions/4', headers=headers)
+            assert saved_inferred.status_code == 200 and saved_inferred.json()['variables_schema'] == inferred
             async with app.state.engine.begin() as conn:
                 models = ['synthetic-a-' + team.hex, 'synthetic-b-' + team.hex]
                 for model in models:
@@ -132,11 +145,24 @@ async def test_admin_prompt_lifecycle_and_access():
             approved = await client.post('/api/admin/eval/runs/' + run.json()['run_id'] + '/approve',
                                          headers=headers, json=approval)
             assert approved.status_code == 200 and approved.json()['score'] == '0E-9'
+            async with app.state.engine.connect() as conn:
+                scores = (await conn.execute(text('''SELECT team_id,task,prompt_version_id,model_id,run_id
+                    FROM approved_model_scores WHERE run_id=:run'''),
+                    {'run': UUID(run.json()['run_id'])})).mappings().all()
+            assert len(scores) == 1
+            assert dict(scores[0]) == {'team_id': team, 'task': 'synthetic',
+                'prompt_version_id': UUID(version.json()['id']), 'model_id': models[0],
+                'run_id': UUID(run.json()['run_id'])}
+            for change in ({'prompt_version_id': str(uuid4())}, {'model_id': 'unknown-model'}):
+                assert (await client.post('/api/admin/eval/runs/' + run.json()['run_id'] + '/approve',
+                    headers=headers, json={**approval, **change})).status_code == 400
             approval['task'] = 'wrong-task'
             assert (await client.post('/api/admin/eval/runs/' + run.json()['run_id'] + '/approve',
                                       headers=headers, json=approval)).status_code == 400
             viewer_session = await client.post('/api/auth/login', json={'login': viewer_login, 'password': password})
             viewer_headers = {'Authorization': 'Bearer ' + viewer_session.json()['access_token']}
+            assert (await client.post('/api/admin/eval/runs/' + run.json()['run_id'] + '/approve',
+                headers=viewer_headers, json={**approval, 'task': 'synthetic'})).status_code == 403
             assert (await client.post(f'/api/admin/prompts/{prompt}/promote', headers=viewer_headers,
                 json={'version': 1, 'label': 'production'})).status_code == 403
             assert (await client.post('/api/auth/logout', headers=headers)).status_code == 200
@@ -144,10 +170,33 @@ async def test_admin_prompt_lifecycle_and_access():
         async with app.state.engine.connect() as conn:
             count = (await conn.execute(text("SELECT COUNT(*) FROM control_audit_events WHERE actor_id=:id AND decision='allow'"),
                                         {'id': admin})).scalar_one()
-            assert count == 10
+            assert count == 12
             denied_count = (await conn.execute(text("SELECT COUNT(*) FROM control_audit_events WHERE actor_id=:id AND decision='deny'"),
                                         {'id': admin})).scalar_one()
             assert denied_count >= 1
+
+    restarted = create_app()
+    async with restarted.router.lifespan_context(restarted):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=restarted), base_url='http://control') as client:
+            session = await client.post('/api/auth/login', json={'login': login, 'password': password})
+            assert session.status_code == 200
+            headers = {'Authorization': 'Bearer ' + session.json()['access_token']}
+            saved = await client.get(f'/api/admin/prompts/{prompt}/versions/1', headers=headers)
+            assert saved.status_code == 200 and saved.json()['content'] == 'Refund {{item}}'
+            report = await client.get('/api/admin/eval/runs/' + run.json()['run_id'], headers=headers)
+            assert report.status_code == 200
+            assert report.json()['status'] == 'PARTIAL'
+            assert report.json()['total'] == 4 and report.json()['failed'] == 4
+            results = await client.get('/api/admin/eval/runs/' + run.json()['run_id'] + '/results', headers=headers)
+            assert results.status_code == 200 and len(results.json()['items']) == 4
+            assert all(item['status'] == 'FAILED' for item in results.json()['items'])
+        async with restarted.state.engine.connect() as conn:
+            active_version = (await conn.execute(text('''SELECT active_version_id FROM prompt_deployments
+                WHERE template_id=:id AND label='production' '''), {'id': UUID(prompt)})).scalar_one()
+            score_count = (await conn.execute(text('''SELECT count(*) FROM approved_model_scores
+                WHERE run_id=:run AND team_id=:team'''),
+                {'run': UUID(run.json()['run_id']), 'team': team})).scalar_one()
+            assert active_version == UUID(version.json()['id']) and score_count == 1
 
 
 async def test_trace_metrics_are_scoped_and_use_recorded_events():
@@ -173,10 +222,11 @@ async def test_trace_metrics_are_scoped_and_use_recorded_events():
             session_ref = 'a' * 64
             for request_id, (latency, outcome) in zip(session_request_ids, ((10, 'success'), (30, 'stream_error'))):
                 await conn.execute(text('''INSERT INTO request_traces(event_id,request_id,team_id,http_status,
-                    provider,cache_kind,cache_eligible,latency_ms,ttft_ms,outcome,session_ref,started_at,finished_at) VALUES (:event,:request,:team,200,
-                    :provider,:cache,true,:latency,:latency,:outcome,:session_ref,:now,:now)'''),
+                    provider,requested_model,cache_kind,cache_eligible,latency_ms,ttft_ms,outcome,session_ref,started_at,finished_at) VALUES (:event,:request,:team,200,
+                    :provider,:model,:cache,true,:latency,:latency,:outcome,:session_ref,:now,:now)'''),
                     {'event': uuid4(), 'request': request_id, 'team': team, 'outcome': outcome,
                      'provider': 'anthropic' if latency == 10 else 'gemini',
+                     'model': 'model-one' if latency == 10 else 'model-two',
                      'cache': 'exact' if latency == 10 else 'miss', 'latency': latency,
                      'session_ref': session_ref, 'now': now})
             await conn.execute(text('''INSERT INTO request_traces(event_id,request_id,team_id,http_status,
@@ -199,6 +249,14 @@ async def test_trace_metrics_are_scoped_and_use_recorded_events():
             await reserve_attempt(conn, attempt_id=uuid4(), team_id=team,
                 global_period_id=global_period, team_period_id=team_period, tokens=10,
                 amount_inr=Decimal('0.2'), price_snapshot={}, request_id=session_request_ids[1], ordinal=1)
+            partial_attempt = uuid4()
+            await reserve_attempt(conn, attempt_id=partial_attempt, team_id=team,
+                global_period_id=global_period, team_period_id=team_period, tokens=10,
+                amount_inr=Decimal('0.2'), price_snapshot={}, request_id=session_request_ids[1], ordinal=2)
+            await conn.execute(text('''INSERT INTO usage_ledger
+                (id,team_id,attempt_id,charge_tokens,charge_inr,source)
+                VALUES (:id,:team,:attempt,NULL,NULL,'synthetic')'''),
+                {'id': uuid4(), 'team': team, 'attempt': partial_attempt})
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://control') as client:
             session = await client.post('/api/auth/login', json={'login': login, 'password': password})
             headers = {'Authorization': 'Bearer ' + session.json()['access_token']}
@@ -217,11 +275,26 @@ async def test_trace_metrics_are_scoped_and_use_recorded_events():
             assert response.json()['ttft_p50_ms'] == 20
             assert response.json()['ttft_p95_ms'] == 29
             assert Decimal(response.json()['spend_inr']) == Decimal('0.123')
+            breakdown = await client.get('/api/admin/metrics/breakdown', headers=headers, params=params)
+            assert breakdown.status_code == 200
+            data = breakdown.json()
+            assert len(data['series']) == 24
+            assert sum(bucket['requests'] for bucket in data['series']) == 3
+            assert sum(bucket['errors'] for bucket in data['series']) == 2
+            assert next(bucket for bucket in data['series'] if bucket['requests'])['error_rate'] == pytest.approx(2 / 3)
+            assert any(bucket['error_rate'] is None for bucket in data['series'])
+            assert sum(model['requests'] for model in data['models']) == 3
+            assert sum(Decimal(model['spend_inr']) for model in data['spend_by_actual_model']) == Decimal('0.123')
+            denied = await client.get('/api/admin/metrics/breakdown', headers=headers,
+                                      params={**params, 'team_id': str(other)})
+            assert denied.status_code == 403
             empty_metrics = await client.get('/api/admin/metrics', headers=headers, params={
                 'team_id': str(team), 'start': (now + timedelta(hours=2)).isoformat(),
                 'end': (now + timedelta(hours=3)).isoformat()})
             assert empty_metrics.status_code == 200 and empty_metrics.json()['guardrail_rate'] is None
             assert len((await client.get('/api/admin/traces', headers=headers, params=params)).json()['items']) == 3
+            filtered_model = await client.get('/api/admin/traces', headers=headers, params={**params, 'model': 'model-one'})
+            assert [item['request_id'] for item in filtered_model.json()['items']] == [str(session_request_ids[0])]
             session_traces = await client.get('/api/admin/traces', headers=headers,
                 params={**params, 'session_ref': session_ref})
             assert session_traces.status_code == 200
@@ -252,18 +325,24 @@ async def test_trace_metrics_are_scoped_and_use_recorded_events():
             assert summary.json()['requests'] == 2
             assert summary.json()['successful_requests'] == 1
             assert summary.json()['errors'] == 1
-            assert summary.json()['attempts'] == 2
-            assert summary.json()['unsettled_attempts'] == 1
+            assert summary.json()['attempts'] == 3
+            assert summary.json()['unsettled_attempts'] == 2
             assert Decimal(summary.json()['settled_cost_inr']) == Decimal('0.123')
+            assert summary.json()['confirmed_refunds'] is None
+            assert summary.json()['known_cost_per_refund_inr'] is None
             assert (await client.get('/api/admin/sessions/' + session_ref, headers=headers,
                                      params={'team_id': str(other)})).status_code == 403
             assert (await client.get('/api/admin/traces', headers=headers,
                 params={**params, 'team_id': str(other), 'provider': 'gemini'})).status_code == 403
             assert (await client.get('/metrics', headers=headers)).status_code == 403
+            assert (await client.get('/api/admin/health/traces', headers=headers)).status_code == 403
             admin_session = await client.post('/api/auth/login',
                 json={'login': global_login, 'password': password})
-            metrics_response = await client.get('/metrics', headers={
-                'Authorization': 'Bearer ' + admin_session.json()['access_token']})
+            admin_headers = {'Authorization': 'Bearer ' + admin_session.json()['access_token']}
+            health = await client.get('/api/admin/health/traces', headers=admin_headers)
+            assert health.status_code == 200
+            assert {'stream_length', 'reported_drops', 'dlq_length', 'dlq_dropped_notices', 'groups'} <= health.json().keys()
+            metrics_response = await client.get('/metrics', headers=admin_headers)
             assert metrics_response.status_code == 200
             assert metrics_response.headers['content-type'].startswith('text/plain; version=0.0.4')
             assert 'tomato_request_traces_retained' in metrics_response.text

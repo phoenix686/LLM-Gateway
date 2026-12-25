@@ -2,8 +2,10 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import time
+from contextlib import asynccontextmanager
 from uuid import UUID
 from uuid import uuid4
 
@@ -12,6 +14,30 @@ import redis.asyncio as redis
 from redis.exceptions import RedisError, ResponseError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def worker_heartbeat(queue, team_id, run_id):
+    async def publish():
+        while True:
+            try:
+                await queue.set(f'tomato:eval:worker:{team_id}:{run_id}', 'seen', ex=20)
+            except (RedisError, OSError, TimeoutError):
+                logger.warning('Evaluation worker heartbeat unavailable')
+            await asyncio.sleep(5)
+
+    task = asyncio.create_task(publish())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
 
 async def authenticate_worker(engine, key):
     if not isinstance(key, str) or not key.startswith('tm_') or len(key) > 128:
@@ -160,7 +186,9 @@ async def main():
         if not 1 <= total <= max_calls:
             raise RuntimeError('Evaluation run is unavailable or exceeds the configured call ceiling')
         consumer = 'eval-' + uuid4().hex
-        async with httpx.AsyncClient(base_url=os.environ['GATEWAY_INTERNAL_URL'], timeout=30) as client:
+        async with worker_heartbeat(queue, team, run_id), httpx.AsyncClient(
+            base_url=os.environ['GATEWAY_INTERNAL_URL'], timeout=30
+        ) as client:
             while True:
                 await recover_interrupted(engine, team, run_id)
                 if not await run_one(engine, client, key, team, run_id):

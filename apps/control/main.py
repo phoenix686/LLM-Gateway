@@ -1,18 +1,22 @@
 """Separately authenticated control-plane service, initially for prompts."""
 import asyncio
 import json
+import logging
 import os
 import hashlib
 import secrets
 from decimal import Decimal
 from contextlib import asynccontextmanager, AsyncExitStack
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import redis.asyncio as redis
+from redis.exceptions import RedisError
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -25,6 +29,8 @@ from packages.common.cpu_pool import BoundedCpuPool
 from packages.common.privacy import PrivacyScanner, PrivacyUnavailable, sensitive_identifier
 from packages.common.prompts import PromptNotFound, create_template, create_version, promote
 from packages.common.session_correlation import valid_session_ref
+
+logger = logging.getLogger(__name__)
 
 
 class Strict(BaseModel):
@@ -148,6 +154,22 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodyLimit)
+    static = Path(__file__).parent / 'static'
+    app.mount('/admin-assets', StaticFiles(directory=static), name='admin-assets')
+
+    @app.middleware('http')
+    async def control_headers(request, call_next):
+        response = await call_next(request)
+        response.headers['Cache-Control'] = 'no-store'
+        response.headers['Content-Security-Policy'] = (
+            "default-src 'self'; script-src 'self'; style-src 'self'; "
+            "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+        )
+        return response
+
+    @app.get('/admin', include_in_schema=False)
+    async def admin_page():
+        return FileResponse(static / 'index.html')
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request, _exc):
@@ -327,8 +349,11 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
     async def get_team(team_id: UUID, actor=Depends(current_actor)):
         require_team(actor, team_id)
         async with app.state.engine.connect() as conn:
-            row = (await conn.execute(text('''SELECT id,name,rpm,budget_inr,token_budget,blocked_topics,enabled,
-                active_policy_id FROM teams WHERE id=:id'''), {'id': team_id})).mappings().one_or_none()
+            row = (await conn.execute(text('''SELECT t.id,t.name,t.rpm,t.budget_inr,t.token_budget,t.blocked_topics,t.enabled,
+                t.active_policy_id,p.version AS active_policy_version,p.strategy AS active_policy_strategy,
+                p.primary_model_id AS active_policy_primary_model
+                FROM teams t LEFT JOIN policies p ON p.id=t.active_policy_id AND p.team_id=t.id
+                WHERE t.id=:id'''), {'id': team_id})).mappings().one_or_none()
         if row is None:
             raise HTTPException(404, 'Team not found')
         return dict(row)
@@ -643,7 +668,7 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
     @app.get('/api/admin/traces')
     async def traces(team_id: UUID, start: datetime, end: datetime, limit: int = 50, offset: int = 0,
                      session_ref: str | None = None, status: int | None = None,
-                     provider: str | None = None, cache: str | None = None,
+                     provider: str | None = None, cache: str | None = None, model: str | None = None,
                      actor=Depends(current_actor)):
         require_team(actor, team_id)
         validate_window(start, end)
@@ -657,12 +682,15 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
             raise HTTPException(400, 'Invalid provider')
         if cache is not None and cache not in ('miss', 'exact', 'semantic', 'bypass'):
             raise HTTPException(400, 'Invalid cache kind')
+        if model is not None and (not model.strip() or len(model) > 128):
+            raise HTTPException(400, 'Invalid model')
         filters = ''
         params = {'team': team_id, 'start': start, 'end': end, 'limit': limit, 'offset': offset}
         for name, column, value in (('session_ref', 'session_ref', session_ref),
                                     ('status', 'http_status', status),
                                     ('provider', 'provider', provider),
-                                    ('cache', 'cache_kind', cache)):
+                                    ('cache', 'cache_kind', cache),
+                                    ('model', 'requested_model', model)):
             if value is not None:
                 filters += f' AND {column}=:{name}'
                 params[name] = value
@@ -711,23 +739,65 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
         if not valid_session_ref(session_ref):
             raise HTTPException(400, 'Invalid session reference')
         async with app.state.engine.connect() as conn:
-            row = (await conn.execute(text('''SELECT
-                count(DISTINCT t.request_id) AS requests,
-                count(DISTINCT t.request_id) FILTER (
-                    WHERE t.http_status<400 AND t.outcome='success') AS successful_requests,
-                count(DISTINCT t.request_id) FILTER (
-                    WHERE t.http_status>=400 OR t.outcome IN ('http_error','stream_error','cancelled')) AS errors,
-                count(DISTINCT a.id) AS attempts,
-                count(DISTINCT a.id) FILTER (WHERE l.id IS NULL) AS unsettled_attempts,
-                COALESCE(sum(l.charge_inr),0)::text AS settled_cost_inr
-                FROM request_traces t
-                LEFT JOIN usage_attempts a ON a.team_id=t.team_id AND a.request_id=t.request_id
+            row = (await conn.execute(text('''WITH traces AS (
+                SELECT * FROM request_traces WHERE team_id=:team AND session_ref=:session_ref
+            ), attempts AS (
+                SELECT a.*, l.id AS ledger_id, l.charge_inr, l.charge_tokens
+                FROM usage_attempts a
+                LEFT JOIN traces t ON t.request_id=a.request_id
                 LEFT JOIN usage_ledger l ON l.attempt_id=a.id
-                WHERE t.team_id=:team AND t.session_ref=:session_ref'''),
+                WHERE a.team_id=:team AND
+                    (a.session_ref=:session_ref OR (a.session_ref IS NULL AND t.request_id IS NOT NULL))
+            ), request_ids AS (
+                SELECT request_id FROM traces UNION SELECT request_id FROM attempts WHERE request_id IS NOT NULL
+            ), synthetic AS (
+                SELECT id FROM mock_sessions WHERE team_id=:team AND session_ref=:session_ref
+            )
+            SELECT
+                (SELECT count(*) FROM request_ids) AS requests,
+                (SELECT count(*) FROM traces) AS recorded_traces,
+                (SELECT count(*) FROM request_ids r WHERE NOT EXISTS
+                    (SELECT 1 FROM traces t WHERE t.request_id=r.request_id)) AS requests_missing_traces,
+                (SELECT count(*) FROM traces WHERE http_status<400 AND outcome='success') AS successful_requests,
+                (SELECT count(*) FROM traces
+                    WHERE http_status>=400 OR outcome IN ('http_error','stream_error','cancelled')) AS errors,
+                (SELECT count(*) FROM attempts) AS attempts,
+                (SELECT count(*) FROM attempts WHERE status NOT IN ('SETTLED','RELEASED') OR
+                    (status='SETTLED' AND (ledger_id IS NULL OR charge_inr IS NULL OR charge_tokens IS NULL)))
+                    AS unsettled_attempts,
+                (SELECT COALESCE(sum(charge_inr),0)::text FROM attempts) AS settled_cost_inr,
+                EXISTS(SELECT 1 FROM synthetic) AS synthetic_session,
+                CASE WHEN EXISTS(SELECT 1 FROM synthetic) THEN
+                    (SELECT count(*) FROM mock_refunds r JOIN synthetic s ON s.id=r.session_id)
+                    ELSE NULL END AS confirmed_refunds'''),
                 {'team': team_id, 'session_ref': session_ref})).mappings().one()
-        if row['requests'] == 0:
+        if row['requests'] == 0 and not row['synthetic_session']:
             raise HTTPException(404, 'Session not found')
-        return {'session_ref': session_ref, **dict(row)}
+        known_average = (Decimal(row['settled_cost_inr']) / row['confirmed_refunds']
+                         if row['confirmed_refunds'] else None)
+        return {'session_ref': session_ref, **dict(row),
+                'known_cost_per_refund_inr': str(known_average) if known_average is not None else None}
+
+    @app.get('/api/admin/sessions/{session_ref}/attempts')
+    async def session_attempts(session_ref: str, team_id: UUID, limit: int = 50, offset: int = 0,
+                               actor=Depends(current_actor)):
+        require_team(actor, team_id)
+        if not valid_session_ref(session_ref):
+            raise HTTPException(400, 'Invalid session reference')
+        if not 1 <= limit <= 200 or offset < 0:
+            raise HTTPException(400, 'Invalid pagination')
+        async with app.state.engine.connect() as conn:
+            rows = (await conn.execute(text('''SELECT a.id,a.request_id,a.ordinal,a.status,a.actual_model,
+                a.price_snapshot->>'provider' AS provider, a.created_at, l.charge_inr,l.charge_tokens,
+                (t.request_id IS NOT NULL) AS trace_available
+                FROM usage_attempts a
+                LEFT JOIN request_traces t ON t.team_id=a.team_id AND t.request_id=a.request_id
+                LEFT JOIN usage_ledger l ON l.attempt_id=a.id
+                WHERE a.team_id=:team AND
+                    (a.session_ref=:session_ref OR (a.session_ref IS NULL AND t.session_ref=:session_ref))
+                ORDER BY a.created_at DESC,a.id LIMIT :limit OFFSET :offset'''),
+                {'team': team_id, 'session_ref': session_ref, 'limit': limit, 'offset': offset})).mappings().all()
+        return {'items': [dict(row) for row in rows]}
 
     @app.get('/api/admin/metrics')
     async def metrics(team_id: UUID, start: datetime, end: datetime, actor=Depends(current_actor)):
@@ -767,6 +837,43 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
         return {**summary, 'spend_inr': str(spend), 'spend_time_basis': 'attempt_created_at',
                 'trace_delivery': 'best_effort',
                 'residual_timing': 'elapsed minus upstream HTTP awaits; includes backpressure and excludes HTTP client processing within those awaits'}
+
+    @app.get('/api/admin/metrics/breakdown')
+    async def metrics_breakdown(team_id: UUID, start: datetime, end: datetime, actor=Depends(current_actor)):
+        require_team(actor, team_id)
+        validate_window(start, end)
+        bucket_seconds = (end - start).total_seconds() / 24
+        params = {'team': team_id, 'start': start, 'end': end, 'bucket_seconds': bucket_seconds}
+        async with app.state.engine.connect() as conn:
+            buckets = (await conn.execute(text('''SELECT
+                LEAST(23, GREATEST(0, floor(extract(epoch FROM (started_at - :start)) / :bucket_seconds)::integer)) AS bucket,
+                count(*) AS requests,
+                count(*) FILTER (WHERE http_status>=400 OR outcome IN ('stream_error','cancelled')) AS errors
+                FROM request_traces WHERE team_id=:team AND started_at>=:start AND started_at<:end
+                GROUP BY bucket ORDER BY bucket'''), params)).mappings().all()
+            models = (await conn.execute(text('''SELECT requested_model,
+                count(*) AS requests,
+                count(*) FILTER (WHERE http_status>=400 OR outcome IN ('stream_error','cancelled')) AS errors,
+                percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) AS p95_ms
+                FROM request_traces WHERE team_id=:team AND started_at>=:start AND started_at<:end
+                GROUP BY requested_model ORDER BY requests DESC, requested_model LIMIT 50'''), params)).mappings().all()
+            spend = (await conn.execute(text('''SELECT a.actual_model, sum(l.charge_inr)::text AS spend_inr
+                FROM usage_attempts a JOIN usage_ledger l ON l.attempt_id=a.id
+                WHERE a.team_id=:team AND l.team_id=:team AND a.created_at>=:start AND a.created_at<:end
+                GROUP BY a.actual_model ORDER BY sum(l.charge_inr) DESC, a.actual_model LIMIT 50'''),
+                params)).mappings().all()
+        by_bucket = {row['bucket']: row for row in buckets}
+        series = []
+        for index in range(24):
+            row = by_bucket.get(index)
+            requests = row['requests'] if row else 0
+            errors = row['errors'] if row else 0
+            series.append({'start': (start + timedelta(seconds=index * bucket_seconds)).isoformat(),
+                           'requests': requests, 'errors': errors,
+                           'error_rate': errors / requests if requests else None})
+        return {'series': series, 'models': [dict(row) for row in models],
+                'spend_by_actual_model': [dict(row) for row in spend],
+                'spend_time_basis': 'attempt_created_at', 'trace_delivery': 'best_effort'}
 
     @app.get('/api/admin/health/providers')
     async def provider_health(actor=Depends(current_actor)):
@@ -906,9 +1013,47 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
             pass
         return {'run_id': str(identifier), 'total_cases': count, 'status': 'PENDING'}
 
+    @app.get('/api/admin/eval/runs')
+    async def list_runs(team_id: UUID, limit: int = 50, offset: int = 0, actor=Depends(current_actor)):
+        require_team(actor, team_id)
+        if not 1 <= limit <= 200 or offset < 0:
+            raise HTTPException(400, 'Invalid pagination')
+        async with app.state.engine.connect() as conn:
+            rows = (await conn.execute(text('''SELECT id,dataset_id,status,created_at,finished_at
+                FROM eval_runs WHERE team_id=:team ORDER BY created_at DESC,id LIMIT :limit OFFSET :offset'''),
+                {'team': team_id, 'limit': limit, 'offset': offset})).mappings().all()
+        return {'items': [dict(row) for row in rows]}
+
+    @app.get('/api/admin/teams/{team_id}/usage-review')
+    async def usage_review(team_id: UUID, limit: int = 50, offset: int = 0, actor=Depends(current_actor)):
+        require_team(actor, team_id, write=True)
+        if not 1 <= limit <= 200 or offset < 0:
+            raise HTTPException(400, 'Invalid pagination')
+        async with app.state.engine.connect() as conn:
+            rows = (await conn.execute(text('''SELECT a.id,a.request_id,a.status,a.created_at,a.actual_model,
+                a.reserved_tokens,a.reserved_inr,a.reservation_exceeded,
+                (a.reservation_exceeded AND NOT EXISTS (
+                    SELECT 1 FROM financial_reviews r
+                    WHERE r.attempt_id=a.id AND r.action='acknowledged_discrepancy'
+                )) AS needs_discrepancy_review,
+                (a.status='SETTLED' AND (l.id IS NULL OR l.charge_inr IS NULL OR l.charge_tokens IS NULL))
+                    AS missing_settlement
+                FROM usage_attempts a LEFT JOIN usage_ledger l ON l.attempt_id=a.id
+                WHERE a.team_id=:team AND (
+                    a.status IN ('UNKNOWN','POSSIBLY_SENT')
+                    OR (a.status='SETTLED' AND (l.id IS NULL OR l.charge_inr IS NULL OR l.charge_tokens IS NULL))
+                    OR (a.reservation_exceeded AND NOT EXISTS (
+                        SELECT 1 FROM financial_reviews r
+                        WHERE r.attempt_id=a.id AND r.action='acknowledged_discrepancy'
+                    ))
+                )
+                ORDER BY a.created_at DESC,a.id LIMIT :limit OFFSET :offset'''),
+                {'team': team_id, 'limit': limit, 'offset': offset})).mappings().all()
+        return {'items': [dict(row) for row in rows]}
+
     @app.get('/api/admin/eval/runs/{run_id}')
     async def get_run(run_id: UUID, actor=Depends(current_actor)):
-        await owned_team('run', run_id, actor)
+        team = await owned_team('run', run_id, actor)
         async with app.state.engine.connect() as conn:
             run = (await conn.execute(text('SELECT id,dataset_id,status,created_at,finished_at FROM eval_runs WHERE id=:id'),
                                       {'id': run_id})).mappings().one()
@@ -940,7 +1085,13 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
             result['cost_per_completed_inr'] = (known_cost / result['completed'] if known_cost is not None
                 and result['completed'] and not result['unknown_usage'] else None)
             reports.append(result)
-        return {**dict(run), **dict(stats), 'experiments': reports}
+        try:
+            worker = await app.state.redis.get(f'tomato:eval:worker:{team}:{run_id}')
+            worker_status = 'recent' if worker else 'not_seen'
+        except (RedisError, OSError, TimeoutError):
+            logger.warning('Evaluation worker status unavailable')
+            worker_status = 'unknown'
+        return {**dict(run), **dict(stats), 'experiments': reports, 'worker_status': worker_status}
 
     @app.get('/api/admin/eval/runs/{run_id}/results')
     async def get_results(run_id: UUID, limit: int = 50, offset: int = 0, actor=Depends(current_actor)):

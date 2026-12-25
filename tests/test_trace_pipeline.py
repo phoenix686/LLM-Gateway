@@ -121,20 +121,25 @@ async def test_trace_outage_does_not_block_gateway_or_accounting(monkeypatch):
             'content': [{'type': 'text', 'text': 'ok'}], 'stop_reason': 'end_turn',
             'usage': {'input_tokens': 3, 'output_tokens': 2}})
     class UnavailableTraceRedis:
-        async def xadd(self, *args, **kwargs):
+        def __init__(self):
+            self.writes = 0
+        async def eval(self, *args, **kwargs):
+            self.writes += 1
             raise OSError('synthetic trace outage')
         async def incrby(self, *args, **kwargs):
             raise OSError('synthetic trace outage')
     app = create_app(upstream_transport=httpx.MockTransport(handler),
                      synthetic_models={'anthropic': 'test-anthropic'})
     async with app.router.lifespan_context(app):
-        app.state.trace_publisher.redis = UnavailableTraceRedis()
+        unavailable = UnavailableTraceRedis()
+        app.state.trace_publisher.redis = unavailable
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
             key = (await client.post('/api/eval/team', json={})).json()['api_key']
             response = await client.post('/v1/chat/completions', headers={'Authorization': 'Bearer ' + key},
                 json={'model': 'test-anthropic', 'messages': [{'role': 'user', 'content': 'hello'}], 'max_tokens': 30})
             assert response.status_code == 200
         await app.state.trace_publisher.queue.join()
+        assert unavailable.writes == 1
         assert app.state.trace_publisher.dropped == 1
         async with app.state.engine.connect() as conn:
             ledger = (await conn.execute(text('''SELECT count(*) FROM usage_ledger l JOIN usage_attempts a

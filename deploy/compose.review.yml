@@ -1,0 +1,93 @@
+# REVIEW TEMPLATE ONLY. No ingress, account, secrets, images or resources are
+# provisioned by this file. Follow DEPLOYMENT_PLAN.md and obtain approval first.
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    env_file: ./private/postgres.env
+    volumes: [postgres_data:/var/lib/postgresql/data]
+    networks: [private]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tomato -d tomato"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redis_data:/data]
+    networks: [private]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+  gateway:
+    image: tomato-release-review:local
+    build:
+      context: ..
+    command: ["python", "-m", "uvicorn", "apps.gateway.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    env_file: ./private/gateway.env
+    environment:
+      LOCAL_EMBEDDING_PATH: /opt/tomato-models/all-MiniLM-L6-v2
+    volumes:
+      - type: bind
+        source: ./models/all-MiniLM-L6-v2
+        target: /opt/tomato-models/all-MiniLM-L6-v2
+        read_only: true
+        bind: {create_host_path: false}
+    ports: ["127.0.0.1:18000:8000"]
+    networks: [private, egress]
+    restart: unless-stopped
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+  control:
+    image: tomato-release-review:local
+    command: ["python", "-m", "uvicorn", "apps.control.main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log"]
+    env_file: ./private/control.env
+    ports: ["127.0.0.1:18001:8001"]
+    networks: [private]
+    restart: unless-stopped
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+  refund:
+    image: tomato-release-review:local
+    command: ["python", "-m", "uvicorn", "apps.refund_agent.main:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log", "--workers", "1"]
+    env_file: ./private/refund.env
+    ports: ["127.0.0.1:18002:8002"]
+    networks: [private]
+    restart: unless-stopped
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      gateway: {condition: service_started}
+  trace-worker:
+    image: tomato-release-review:local
+    command: ["python", "-m", "apps.trace_worker.worker"]
+    env_file: ./private/trace-worker.env
+    networks: [private]
+    restart: unless-stopped
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+  eval-worker:
+    profiles: [evaluation]
+    image: tomato-release-review:local
+    command: ["python", "-m", "apps.eval_worker.worker"]
+    env_file: ./private/eval-worker.env
+    networks: [private]
+    restart: "no"
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      gateway: {condition: service_started}
+networks:
+  private:
+    internal: true
+  egress: {}
+volumes:
+  postgres_data: {}
+  redis_data: {}

@@ -21,6 +21,7 @@ class Element {
   replaceChildren(...children) { this.children = children; this.value = ''; }
   removeChild(child) { this.children.splice(this.children.indexOf(child), 1); }
   get firstChild() { return this.children[0]; }
+  get options() { return this.children; }
   addEventListener(name, handler) { this.listeners[name] = handler; }
 }
 
@@ -64,6 +65,7 @@ test('general questions need no order and proposals require explicit selections'
   await get('login-form').listeners.submit(event);
   assert.equal(get('order').children[0].textContent, 'Select an order');
   assert.match(get('order').children[1].textContent, /12345678.*delivered.*123\.45/);
+  assert.equal(get('order-selected').textContent, '');
   get('message').value = 'What is the policy?';
   await get('chat-form').listeners.submit(event);
   const body = JSON.parse(calls.find(call => call.url.endsWith('/chat')).options.body);
@@ -80,6 +82,8 @@ test('general questions need no order and proposals require explicit selections'
   assert.match(get('notice').textContent, /Select an order and reason/);
   assert.equal(calls.filter(call => call.url.endsWith('/chat')).length, 2);
   get('order').value = '12345678-0000-0000-0000-000000000000';
+  get('order').listeners.change();
+  assert.equal(get('order-selected').textContent, get('order').children[1].textContent);
   get('reason').value = 'damaged';
   await get('chat-form').listeners.submit(event);
   const proposalRequest = JSON.parse(calls.filter(call => call.url.endsWith('/chat'))[2].options.body);
@@ -88,6 +92,7 @@ test('general questions need no order and proposals require explicit selections'
   assert.equal(proposalRequest.request_refund, true);
   get('sign-out').listeners.click();
   assert.equal(get('reply').children.length, 0);
+  assert.equal(get('order-selected').textContent, '');
 });
 
 test('expired sessions clear local state and show a useful message', async () => {

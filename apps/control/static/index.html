@@ -47,6 +47,7 @@
         <div class="scope-controls">
           <label for="team" class="visually-hidden">Team</label><select id="team"></select>
           <div class="team-pagination"><button id="team-previous" type="button" aria-label="Previous teams">‹</button><span id="team-page"></span><button id="team-next" type="button" aria-label="Next teams">›</button></div>
+          <span id="team-selected" class="selected-label" aria-hidden="true"></span>
           <label for="time-range" class="visually-hidden">Time range</label>
           <select id="time-range" aria-label="Time range"><option value="1">Last hour</option><option value="24" selected>Last 24 hours</option><option value="168">Last 7 days</option><option value="720">Last 30 days</option></select>
         </div>
@@ -105,7 +106,7 @@
           <div class="panel-heading"><div><p class="eyebrow muted-eyebrow">ROUTING</p><h2>Policies</h2><p>Versioned routing and model access for this team.</p></div><span class="panel-icon" aria-hidden="true"><svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M8 11h24M8 20h24M8 29h24"/><circle cx="16" cy="11" r="3" fill="#eef5ee"/><circle cx="25" cy="20" r="3" fill="#eef5ee"/><circle cx="14" cy="29" r="3" fill="#eef5ee"/></svg></span></div>
           <p id="active-policy-summary" class="active-policy" role="status">Select a team to see its active policy.</p>
           <details id="policy-create" class="action-disclosure" hidden><summary>Create policy version</summary><form id="policy-create-form" class="action-form">
-            <p class="form-note">A new version is inactive until you activate it. Specify the full configuration; omitted settings use the defaults shown.</p>
+            <p class="form-note">With an explicitly active policy, a new version is inactive until activated. If no policy is explicitly active, the latest version is used. Specify the full configuration; omitted settings use the defaults shown.</p>
             <p id="policy-options-status" class="form-note" role="status"></p>
             <label>Strategy<select id="policy-strategy"><option value="cheapest">Cheapest</option><option value="fastest">Fastest</option><option value="best_quality">Best quality</option></select></label>
             <label>Primary model<select id="policy-primary" required><option value="">Select a model</option></select></label>

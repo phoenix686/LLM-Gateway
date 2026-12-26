@@ -67,7 +67,14 @@ async function request(path, options = {}) {
   const headers = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = 'Bearer ' + token;
   const response = await fetch(path, { ...options, headers, cache: 'no-store' });
-  const data = await response.json();
+  let data;
+  try {
+    data = await response.json();
+  } catch (error) {
+    if (error.name !== 'SyntaxError') throw error;
+    throw new Error(response.ok ? 'Server returned an invalid response.' :
+      'Request failed (HTTP ' + response.status + '). Please try again.');
+  }
   if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Request failed. Check the submitted fields.');
   return data;
 }
@@ -795,7 +802,7 @@ function showTrace(value) {
   const raw = document.createElement('details');
   raw.className = 'disclosure';
   const rawLabel = document.createElement('summary');
-  rawLabel.textContent = 'View raw trace';
+  rawLabel.textContent = 'View trace metadata';
   const pre = document.createElement('pre');
   pre.textContent = JSON.stringify(value, null, 2);
   raw.appendChild(rawLabel);
@@ -1130,6 +1137,12 @@ async function refresh() {
   }
 }
 
+function updateSelectedTeamLabel() {
+  const select = el('team');
+  const selected = Array.from(select.options).find(option => option.value === select.value);
+  el('team-selected').textContent = selected ? selected.textContent : '';
+}
+
 async function loadTeams(page) {
   const current = ++teamLoad;
   const activeToken = token;
@@ -1151,6 +1164,7 @@ async function loadTeams(page) {
       select.appendChild(option);
     }
     if (items.slice(0, pageSize).some(team => team.id === previousTeam)) select.value = previousTeam;
+    updateSelectedTeamLabel();
     if (select.value !== previousTeam) { clearTraceWindow(); clearTeamDrafts(); }
     el('team-page').textContent = 'Page ' + (page + 1);
     el('team-previous').disabled = page === 0;
@@ -1199,6 +1213,7 @@ function signOut() {
   el('key-result').className = '';
   for (const id of ['team', 'time-range', 'team-previous', 'team-next', 'refresh']) el(id).disabled = false;
   el('team').replaceChildren();
+  updateSelectedTeamLabel();
   for (const id of detailIds) el(id).replaceChildren();
   el('team-status').replaceChildren();
   el('dashboard').hidden = true;
@@ -1238,6 +1253,7 @@ el('login-form').addEventListener('submit', async event => {
   }
 });
 el('team').addEventListener('change', () => {
+  updateSelectedTeamLabel();
   clearTraceWindow();
   clearTeamDrafts();
   return refresh();

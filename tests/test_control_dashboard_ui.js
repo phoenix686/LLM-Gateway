@@ -52,6 +52,31 @@ function navigation(document, hash = '') {
   return { ids, links, listeners, window };
 }
 
+test('non-JSON server responses show safe actionable errors', async () => {
+  const elements = new Map();
+  const document = {
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, new Element());
+      return elements.get(id);
+    },
+    createElement() { return new Element(); },
+    createElementNS() { return new Element(); },
+  };
+  let response = { ok: false, status: 500, json: async () => { throw new SyntaxError('sensitive server body'); } };
+  const fetch = async () => response;
+  const script = fs.readFileSync(path.join(__dirname, '..', 'apps', 'control', 'static', 'app.js'), 'utf8');
+  const context = vm.createContext({ document, fetch, window: navigation(document).window, encodeURIComponent });
+  vm.runInContext(script, context);
+
+  await assert.rejects(context.request('/synthetic'), { message: 'Request failed (HTTP 500). Please try again.' });
+  response = { ok: true, status: 200, json: async () => { throw new SyntaxError('sensitive server body'); } };
+  await assert.rejects(context.request('/synthetic'), { message: 'Server returned an invalid response.' });
+  response = { ok: false, status: 403, json: async () => ({ detail: 'Access denied' }) };
+  await assert.rejects(context.request('/synthetic'), { message: 'Access denied' });
+  response = { ok: false, status: 503, json: async () => { throw new TypeError('connection interrupted'); } };
+  await assert.rejects(context.request('/synthetic'), { message: 'connection interrupted' });
+});
+
 test('dashboard renders API data as text and revokes its in-memory session', async () => {
   const elements = new Map();
   const document = {
@@ -109,6 +134,7 @@ test('dashboard renders API data as text and revokes its in-memory session', asy
   assert.equal(teamDetails[1].children[1].textContent, '—');
   assert.equal(document.getElementById('team-status').textContent, 'Status unavailable');
   assert.equal(document.getElementById('team').children[0].textContent, '<img> (team-one)');
+  assert.equal(document.getElementById('team-selected').textContent, '<img> (team-one)');
   const modelCell = document.getElementById('models').children[0].children[1].children[0].children[0];
   assert.equal(document.getElementById('models').children[0].tabIndex, 0);
   assert.match(document.getElementById('models').children[0]['aria-label'], /scroll horizontally/);
@@ -244,6 +270,14 @@ test('status badges distinguish known states without changing unknown values', (
   assert.equal(document.getElementById('team-details').children.length, 3);
   context.showTeam({ enabled: false });
   assert.equal(document.getElementById('team-status').children[1].textContent, 'Disabled');
+  context.showTeam({ active_policy_id: null, active_policy_version: 2,
+    active_policy_strategy: 'fastest', active_policy_primary_model: 'test-model' });
+  assert.equal(document.getElementById('active-policy-summary').textContent,
+    'Active policy: version 2 · fastest · Primary model: test-model');
+  context.showTeam({ active_policy_id: 'policy-one', active_policy_version: 1,
+    active_policy_strategy: 'cheapest', active_policy_primary_model: 'test-model' });
+  assert.equal(document.getElementById('active-policy-summary').textContent,
+    'Active policy: version 1 · cheapest · Primary model: test-model');
   context.showTeam({});
   assert.equal(document.getElementById('team-status').textContent, 'Status unavailable');
 });
@@ -272,6 +306,7 @@ test('trace details show recorded timings and attempts without HTML interpretati
   assert.equal(detail.children[2].children[0].children[2].textContent, '5 + 10 ms');
   assert.equal(detail.children[2].children[1].children[2].textContent, 'Timing unavailable');
   assert.equal(detail.children[3].children[1].children[1].children[0].children[2].textContent, 'synthetic');
+  assert.equal(detail.children[4].children[0].textContent, 'View trace metadata');
 });
 
 test('management actions respect roles and require confirmation', async () => {
@@ -380,6 +415,7 @@ test('team and model lists move between pages without losing the selected team s
   assert.equal(document.getElementById('models').children[0].children[1].children[0].children[0].textContent, 'model-0');
   await document.getElementById('team-next').listeners.click();
   assert.equal(document.getElementById('team').value, 'team-50');
+  assert.equal(document.getElementById('team-selected').textContent, 'Team 50 (team-50)');
   assert.equal(document.getElementById('metrics').children[0].children[1].textContent, '50');
   assert.match(document.getElementById('requests-chart').children[0].textContent, /^Scale: 0–50 requests/);
   assert.equal(document.getElementById('team-next').disabled, true);
@@ -387,6 +423,12 @@ test('team and model lists move between pages without losing the selected team s
   assert.ok(calls.some(url => url.startsWith('/api/admin/metrics/breakdown?team_id=team-50&')));
   await document.getElementById('team-previous').listeners.click();
   assert.equal(document.getElementById('team').value, 'team-0');
+  assert.equal(document.getElementById('team-selected').textContent, 'Team 0 (team-0)');
+  document.getElementById('team').value = 'team-1';
+  await document.getElementById('team').listeners.change();
+  assert.equal(document.getElementById('team-selected').textContent, 'Team 1 (team-1)');
+  document.getElementById('team').value = 'team-0';
+  await document.getElementById('team').listeners.change();
   assert.equal(document.getElementById('metrics').children[0].children[1].textContent, '1');
   assert.match(document.getElementById('requests-chart').children[0].textContent, /^Scale: 0–1 requests/);
   assert.equal(document.getElementById('team-previous').disabled, true);

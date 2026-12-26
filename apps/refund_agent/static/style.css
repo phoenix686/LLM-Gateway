@@ -19,6 +19,10 @@ button.secondary { color: #253561; background: #e9edf7; }
 .output { white-space: pre-wrap; margin-bottom: 20px; }
 .message { margin: 0 0 12px; }
 .history-note { color: #49556b; font-size: .875rem; }
+.selected-label { display: none; }
+@media (max-width: 650px) {
+  .selected-label:not(:empty) { display: block; color: #49556b; font-size: .875rem; font-weight: 400; overflow-wrap: anywhere; }
+}
 .proposal { margin-top: 20px; padding: 16px; background: #eef4ff; border: 1px solid #bfd0f5; border-radius: 8px; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; }
 #notice { color: #993d27; min-height: 1.5em; }

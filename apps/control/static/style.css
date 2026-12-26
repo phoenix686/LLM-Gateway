@@ -51,7 +51,7 @@ h1, h2, h3, p { margin-top: 0; }
 .login-form label, .limit-fields label { font-size: 12px; font-weight: 700; color: #52665a; }
 .login-form input, .limit-fields input, select { width: 100%; min-width: 0; border: 1px solid #dfe7df; background: #fff; color: #263d33; border-radius: 9px; padding: 12px 13px; font-size: 13px; }
 .login-form input { margin-bottom: 11px; }
-input::placeholder { color: #aeb9b0; }
+input::placeholder { color: #617569; opacity: 1; }
 .button-primary, .button-secondary, .button-quiet, .team-pagination button, .pagination button, td button { border-radius: 9px; font-size: 12px; font-weight: 700; transition: background .15s, border-color .15s; }
 .button-primary { border: 1px solid #a93f2e; background: #a93f2e; color: #fff; padding: 13px 16px; }
 .button-primary:hover:not(:disabled) { background: #bc4e3b; }
@@ -81,6 +81,7 @@ input::placeholder { color: #aeb9b0; }
 .scope-icon svg { width: 24px; height: 24px; }
 .scope-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; min-width: 0; }
 .scope-controls select { max-width: 340px; min-width: 180px; background: #fafcf9; }
+.selected-label { display: none; }
 .team-pagination { display: flex; align-items: center; gap: 8px; color: #97a69b; font-size: 11px; white-space: nowrap; }
 .team-pagination button { width: 30px; height: 32px; border: 1px solid #e4ebe4; background: #fff; color: #65796c; font-size: 18px; line-height: 1; }
 .section-heading, .panel-heading { display: flex; justify-content: space-between; align-items: start; gap: 15px; }
@@ -129,6 +130,7 @@ input::placeholder { color: #aeb9b0; }
 .trace-filters, .inline-action { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin: 0 0 16px; }
 .trace-filters label, .inline-action label { display: grid; gap: 6px; color: #52665a; font-size: 11px; font-weight: 700; }
 .trace-filters input, .trace-filters select, .inline-action select { min-width: 0; padding: 9px; border: 1px solid #dfe7df; border-radius: 9px; background: #fff; color: #263d33; font-size: 12px; }
+#trace-status { width: 8rem; max-width: 100%; }
 .trace-summary { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
 .trace-summary span { padding: 7px 10px; border-radius: 8px; background: #f3f8f2; color: #315d4d; font-size: 12px; }
 .trace-stages { display: grid; gap: 8px; }
@@ -250,6 +252,7 @@ pre { padding: 14px; background: #f7faf6; border: 1px solid #edf2eb; border-radi
   .scope-bar { align-items: stretch; flex-direction: column; margin-bottom: 24px; }
   .scope-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
   .scope-controls select { min-width: 0; max-width: none; }
+  .scope-controls .selected-label:not(:empty) { display: block; grid-column: 1 / -1; color: #405b4a; font-size: 12px; overflow-wrap: anywhere; }
   .scope-controls #time-range { grid-column: 1 / -1; }
   .section-nav { flex-wrap: wrap; overflow: visible; }
   .section-nav a { flex: 1 1 auto; text-align: center; }

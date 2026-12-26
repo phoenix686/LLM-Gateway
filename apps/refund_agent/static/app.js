@@ -54,6 +54,12 @@ function addMessage(role, text) {
   if (history.children.length > 50) history.removeChild(history.firstChild);
 }
 
+function updateSelectedOrderLabel() {
+  const select = element('order');
+  const selected = Array.from(select.options).find(option => option.value && option.value === select.value);
+  element('order-selected').textContent = selected ? selected.textContent : '';
+}
+
 function signOut(revoke = true) {
   const previous = token;
   token = null;
@@ -64,6 +70,7 @@ function signOut(revoke = true) {
   element('request-refund').checked = false;
   for (const id of ['order', 'reason', 'message', 'request-refund', 'chat-submit']) element(id).disabled = false;
   element('order').replaceChildren();
+  updateSelectedOrderLabel();
   element('reply').textContent = '';
   element('proposal').hidden = true;
   element('chat-panel').hidden = true;
@@ -82,6 +89,7 @@ function signOut(revoke = true) {
 element('sign-out').addEventListener('click', () => signOut());
 for (const id of ['order', 'reason']) {
   element(id).addEventListener('change', () => {
+    if (id === 'order') updateSelectedOrderLabel();
     proposalId = null;
     element('proposal').hidden = true;
   });
@@ -112,6 +120,7 @@ element('login-form').addEventListener('submit', async event => {
       option.textContent = `${order.id.slice(0, 8)} · ${order.status} · ₹${(order.paid_paise / 100).toFixed(2)} · ${delivery}`;
       select.appendChild(option);
     }
+    updateSelectedOrderLabel();
     element('login-panel').hidden = true;
     element('chat-panel').hidden = false;
     element('notice').textContent = orders.items.length

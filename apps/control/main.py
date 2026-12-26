@@ -352,7 +352,9 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
             row = (await conn.execute(text('''SELECT t.id,t.name,t.rpm,t.budget_inr,t.token_budget,t.blocked_topics,t.enabled,
                 t.active_policy_id,p.version AS active_policy_version,p.strategy AS active_policy_strategy,
                 p.primary_model_id AS active_policy_primary_model
-                FROM teams t LEFT JOIN policies p ON p.id=t.active_policy_id AND p.team_id=t.id
+                FROM teams t LEFT JOIN policies p ON p.id=COALESCE(t.active_policy_id,
+                    (SELECT id FROM policies WHERE team_id=t.id ORDER BY version DESC LIMIT 1))
+                    AND p.team_id=t.id
                 WHERE t.id=:id'''), {'id': team_id})).mappings().one_or_none()
         if row is None:
             raise HTTPException(404, 'Team not found')

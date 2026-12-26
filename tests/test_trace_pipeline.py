@@ -2,12 +2,16 @@
 import json
 import os
 import asyncio
+from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from sqlalchemy import text
 
+from apps.control.auth import session_digest
+from apps.control.main import create_app as create_control
+from apps.gateway.keys import key_digest
 from apps.gateway.main import create_app
 from apps.gateway.trace_publisher import TracePublisher
 from apps.trace_worker.worker import ensure_group, parse_event, project_batch, project_message, prune_traces, serve, trim_acknowledged
@@ -215,6 +219,91 @@ async def test_gateway_trace_is_safe_and_projection_idempotent(monkeypatch):
         assert not await project_message(app.state.redis, app.state.engine, stream, group, bad_id, received[0][1][0][1])
         dlq = await app.state.redis.xrange(stream + ':dlq')
         assert samples[0].encode() not in repr(dlq).encode()
+
+
+async def test_trace_api_excludes_synthetic_conversation_and_upstream_error(caplog, monkeypatch):
+    if not os.getenv('RUN_LOCAL_INFRA_TESTS'):
+        pytest.skip('isolated PostgreSQL and Redis required')
+    monkeypatch.setenv('ENABLE_EVAL_HOOKS', 'true')
+    prompt_marker, output_marker, error_marker, argument_marker, result_marker = (
+        'tracepromptmarker', 'traceoutputmarker', 'traceerrormarker',
+        'toolargumentmarker', 'toolresultmarker',
+    )
+    namespace = 'tomato:test:trace-boundary:' + uuid4().hex
+    upstream_requests = []
+
+    def handler(request):
+        upstream_requests.append(request.content)
+        if b'triggerupstreamfailure' in request.content:
+            return httpx.Response(400, json={'error': {'message': error_marker}})
+        return httpx.Response(200, json={'id': 'msg_synthetic', 'model': 'test-anthropic',
+            'content': [{'type': 'text', 'text': output_marker}], 'stop_reason': 'end_turn',
+            'usage': {'input_tokens': 3, 'output_tokens': 2}})
+
+    gateway = create_app(upstream_transport=httpx.MockTransport(handler),
+                         synthetic_models={'anthropic': 'test-anthropic'}, test_namespace=namespace)
+    control = create_control(privacy_factory=lambda: None)
+    async with gateway.router.lifespan_context(gateway), control.router.lifespan_context(control):
+        stream, group = namespace + ':trace:stream', 'trace-boundary'
+        await ensure_group(gateway.state.redis, stream, group)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway), base_url='http://gateway') as client:
+            key = (await client.post('/api/eval/team', json={})).json()['api_key']
+            headers = {'Authorization': 'Bearer ' + key}
+            good = await client.post('/v1/chat/completions', headers=headers,
+                json={'model': 'auto', 'messages': [{'role': 'user', 'content': prompt_marker}], 'max_tokens': 30})
+            bad = await client.post('/v1/chat/completions', headers=headers,
+                json={'model': 'auto', 'messages': [{'role': 'user', 'content': 'triggerupstreamfailure'}],
+                      'max_tokens': 30})
+            tool = await client.post('/v1/chat/completions', headers=headers, json={
+                'model': 'auto', 'messages': [
+                    {'role': 'user', 'content': 'run the synthetic lookup'},
+                    {'role': 'assistant', 'content': None, 'tool_calls': [{
+                        'id': 'call_synthetic', 'type': 'function', 'function': {
+                            'name': 'lookup', 'arguments': json.dumps({'value': argument_marker}),
+                        },
+                    }]},
+                    {'role': 'tool', 'tool_call_id': 'call_synthetic', 'content': result_marker},
+                ], 'max_tokens': 30,
+            })
+            assert good.status_code == 200 and output_marker in good.text
+            assert bad.status_code >= 400 and error_marker not in bad.text
+            assert tool.status_code == 200
+            assert argument_marker.encode() in upstream_requests[-1]
+            assert result_marker.encode() in upstream_requests[-1]
+        await gateway.state.trace_publisher.queue.join()
+        messages = (await gateway.state.redis.xreadgroup(group, 'reader', {stream: '>'}, count=10))[0][1]
+        assert len(messages) == 3
+        markers = (prompt_marker, output_marker, error_marker, argument_marker, result_marker, key)
+        for marker in markers:
+            assert marker.encode() not in repr(messages).encode()
+            assert marker not in caplog.text
+        for identifier, fields in messages:
+            assert await project_message(gateway.state.redis, gateway.state.engine, stream, group, identifier, fields)
+        token = 'tc_' + uuid4().hex
+        async with control.state.engine.begin() as conn:
+            team = (await conn.execute(text('SELECT team_id FROM team_keys WHERE digest=:digest'),
+                                       {'digest': key_digest(key)})).scalar_one()
+            actor = uuid4()
+            await conn.execute(text('''INSERT INTO control_admins(id,login,password_hash,role,team_id)
+                VALUES (:id,:login,'unused','viewer',:team)'''),
+                {'id': actor, 'login': 'trace-viewer-' + uuid4().hex, 'team': team})
+            await conn.execute(text('''INSERT INTO control_sessions(id,admin_id,digest,expires_at)
+                VALUES (:id,:admin,:digest,:expires)'''),
+                {'id': uuid4(), 'admin': actor, 'digest': session_digest(token),
+                 'expires': datetime.now(timezone.utc) + timedelta(hours=1)})
+            rows = (await conn.execute(text('SELECT * FROM request_traces WHERE team_id=:team'),
+                                       {'team': team})).mappings().all()
+            for marker in markers:
+                assert marker not in repr(rows)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=control), base_url='http://control') as client:
+            for response in (good, bad, tool):
+                detail = await client.get('/api/admin/traces/' + response.headers['x-request-id'],
+                    params={'team_id': str(team)}, headers={'Authorization': 'Bearer ' + token})
+                assert detail.status_code == 200
+                for marker in markers:
+                    assert marker not in detail.text
+        for marker in markers:
+            assert marker not in caplog.text
 
 
 async def test_pending_trace_is_reclaimed_after_projection_failure(monkeypatch):

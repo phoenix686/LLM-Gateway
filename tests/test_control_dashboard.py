@@ -23,6 +23,7 @@ async def test_dashboard_assets_and_unauthenticated_api():
         assert page.headers['cache-control'] == 'no-store'
         assert "frame-ancestors 'none'" in page.headers['content-security-policy']
         assert '/admin-assets/app.js' in page.text
+        assert 'If no policy is explicitly active, the latest version is used.' in page.text
         default = re.search(r'<textarea id="version-schema">([^<]+)</textarea>', page.text)
         example = re.search(r'<details class="schema-example">.*?<pre>([^<]+)</pre>', page.text)
         assert default and example
@@ -35,6 +36,59 @@ async def test_dashboard_assets_and_unauthenticated_api():
         assert (await client.get('/api/admin/metrics/breakdown', params={
             'team_id': str(uuid4()), 'start': '2026-01-01T00:00:00Z', 'end': '2026-01-02T00:00:00Z',
         })).status_code == 401
+
+
+async def test_team_summary_uses_effective_policy_and_preserves_explicit_pointer():
+    if not os.getenv('RUN_LOCAL_INFRA_TESTS'):
+        pytest.skip('isolated PostgreSQL and Redis required')
+    app = create_app(privacy_factory=lambda: None)
+    team, other = uuid4(), uuid4()
+    admin, viewer, first, latest = (uuid4() for _ in range(4))
+    admin_token, viewer_token = 'tc_' + uuid4().hex, 'tc_' + uuid4().hex
+    model = 'test-policy-' + uuid4().hex
+    async with app.router.lifespan_context(app):
+        async with app.state.engine.begin() as conn:
+            for identity in (team, other):
+                await conn.execute(text('''INSERT INTO teams(id,name,rpm,budget_inr,blocked_topics)
+                    VALUES (:id,'synthetic',60,100,'[]')'''), {'id': identity})
+            await conn.execute(text('''INSERT INTO models(id,provider,upstream_model_id,capabilities,enabled)
+                VALUES (:id,'anthropic',:id,'{}',true)'''), {'id': model})
+            for identity, version, strategy in ((first, 1, 'cheapest'), (latest, 2, 'fastest')):
+                await conn.execute(text('''INSERT INTO policies
+                    (id,team_id,version,primary_model_id,strategy,allowed_models)
+                    VALUES (:id,:team,:version,:model,:strategy,CAST(:allowed AS JSON))'''),
+                    {'id': identity, 'team': team, 'version': version, 'model': model, 'strategy': strategy,
+                     'allowed': json.dumps([model])})
+            for identity, role, owner, token in (
+                (admin, 'admin', None, admin_token), (viewer, 'viewer', other, viewer_token),
+            ):
+                await conn.execute(text('''INSERT INTO control_admins(id,login,password_hash,role,team_id)
+                    VALUES (:id,:login,'unused',:role,:team)'''),
+                    {'id': identity, 'login': 'policy-summary-' + uuid4().hex, 'role': role, 'team': owner})
+                await conn.execute(text('''INSERT INTO control_sessions(id,admin_id,digest,expires_at)
+                    VALUES (:id,:admin,:digest,:expires)'''),
+                    {'id': uuid4(), 'admin': identity, 'digest': session_digest(token),
+                     'expires': datetime.now(timezone.utc) + timedelta(hours=1)})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://control') as client:
+            headers = {'Authorization': 'Bearer ' + admin_token}
+            endpoint = f'/api/admin/teams/{team}'
+            fallback = await client.get(endpoint, headers=headers)
+            assert fallback.status_code == 200
+            assert fallback.json()['active_policy_id'] is None
+            assert (fallback.json()['active_policy_version'], fallback.json()['active_policy_strategy'],
+                    fallback.json()['active_policy_primary_model']) == (2, 'fastest', model)
+            listing = await client.get(endpoint + '/policies', headers=headers)
+            assert [p['version'] for p in listing.json()['items'] if p['active']] == [2]
+            assert (await client.get(endpoint, headers={'Authorization': 'Bearer ' + viewer_token})).status_code == 403
+            empty = (await client.get(f'/api/admin/teams/{other}', headers=headers)).json()
+            assert empty['active_policy_id'] is None and empty['active_policy_version'] is None
+            assert (await client.post(endpoint + '/policies/1/activate', headers=headers)).status_code == 200
+            active = (await client.get(endpoint, headers=headers)).json()
+            assert active['active_policy_id'] == str(first)
+            assert (active['active_policy_version'], active['active_policy_strategy'],
+                    active['active_policy_primary_model']) == (1, 'cheapest', model)
+            listing = await client.get(endpoint + '/policies', headers=headers)
+            assert [p['version'] for p in listing.json()['items'] if p['active']] == [1]
 
 
 async def test_run_list_is_scoped_and_paginated(monkeypatch):

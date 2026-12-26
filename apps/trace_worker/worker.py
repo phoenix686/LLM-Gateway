@@ -22,7 +22,7 @@ OPTIONAL_FIELDS = {'outcome', 'ttft_ms', 'requested_model', 'prompt_version', 'p
                    'upstream_http_wait_ms', 'residual_elapsed_ms', 'guardrail', 'spans', 'cache_eligible',
                    'session_ref'}
 SPAN_STAGES = {'authentication', 'rate_limit', 'prompt', 'privacy_input', 'routing_admission',
-               'cache_eligibility', 'embedding', 'cache_lookup', 'budget_reserve',
+               'cache_eligibility', 'embedding', 'cache_lookup', 'cache_budget', 'privacy_cache_output', 'budget_reserve',
                'stream_prefetch', 'provider_attempt', 'settlement', 'privacy_output'}
 INSERT_TRACE = text('''INSERT INTO request_traces
     (event_id,request_id,team_id,http_status,provider,cache_kind,fallback_count,latency_ms,started_at,finished_at,

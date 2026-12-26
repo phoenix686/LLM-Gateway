@@ -385,6 +385,9 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
                                                 and not sensitive_identifier(body.model) else 'policy')
         if identity['purpose'] != 'interactive' and request.headers.get('X-Tomato-Chaos'):
             return error(400,'invalid_request_error','Service requests cannot use chaos')
+        single_attempt = request.headers.get('X-Tomato-Single-Attempt')
+        if single_attempt not in (None, 'true') or (single_attempt and body.response_format):
+            return error(400, 'invalid_request_error', 'Invalid single-attempt request')
         try:
             await app.state.redis.incr(f"{app.state.namespace}:metrics:cache:requests")
         except RedisError:
@@ -440,7 +443,8 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
                                 rpm=identity['rpm'],body=payload,chaos=chaos,namespace=app.state.namespace,
                                 request_id=request.state.request_id,service_purpose=identity['purpose'],
                                 policy_version=identity['policy_version'],
-                                session_ref=getattr(request.state, 'trace_session_ref', None))
+                                session_ref=getattr(request.state, 'trace_session_ref', None),
+                                single_attempt=single_attempt == 'true')
         primary_model_id = context.routing.models[0].candidate.model_id
         cache_info = None
         cache_vector = None
@@ -464,12 +468,14 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
                                 question=question, vector=cache_vector, threshold=threshold,
                                 embedding_version=getattr(app.state.embedder,'version',EMBEDDING_VERSION))
                     if hit:
-                        await check_hit_budget(context)
-                        try:
-                            result = await app.state.privacy_pool.run(app.state.privacy.response,
-                                hit['sanitized_response'], identity['blocked_topics'])
-                        except TimeoutError:
-                            raise PrivacyUnavailable() from None
+                        with trace_stage('cache_budget'):
+                            await check_hit_budget(context)
+                        with trace_stage('privacy_cache_output'):
+                            try:
+                                result = await app.state.privacy_pool.run(app.state.privacy.response,
+                                    hit['sanitized_response'], identity['blocked_topics'])
+                            except TimeoutError:
+                                raise PrivacyUnavailable() from None
                         result['id'] = 'chatcmpl-'+uuid4().hex
                         result['created'] = int(time.time())
                         result['usage'] = {'prompt_tokens':0,'completion_tokens':0,'total_tokens':0}

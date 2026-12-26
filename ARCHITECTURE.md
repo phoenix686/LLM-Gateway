@@ -2,6 +2,8 @@
 
 The local gateway uses FastAPI, PostgreSQL, Redis, Alembic and HTTPX. Provider adapters use the native Anthropic and Gemini HTTP APIs and expose the OpenAI-compatible chat and SSE contracts. Keys belong to the gateway; tenant identity comes from a stored key digest.
 
+The synthetic refund agent uses one process-local, privacy-rescanned conversation store scoped to the verified team, customer and session. It requests single-attempt gateway dispatch so uncertain sends are not replayed; refund confirmation remains a separate server-authorized action. Ledger attempts remain the accounting source of truth even if asynchronous trace projection is delayed. Review-only hosting files are described in [the deployment plan](deploy/DEPLOYMENT_PLAN.md); provider traffic and public release remain gated.
+
 ```mermaid
 flowchart LR
   SDK[Client] --> GW[Authenticated gateway]

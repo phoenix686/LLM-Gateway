@@ -163,6 +163,89 @@ async def test_explicit_decision_and_session_expiry_are_required(shop):
             await get_order(conn, alice, orders['damaged'], now=now + timedelta(hours=1))
 
 
+async def test_confirmation_waits_for_inflight_revocation(shop):
+    engine, _, orders, (alice, _, _) = shop
+    async with engine.begin() as conn:
+        proposal = await propose_refund(conn, alice, orders['damaged'], 'damaged')
+    async with engine.connect() as conn:
+        transaction = await conn.begin()
+        await conn.execute(text('UPDATE mock_sessions SET revoked_at=now() WHERE token_digest=:digest'),
+                           {'digest': hashlib.sha256(alice.encode()).hexdigest()})
+        async def confirm():
+            try:
+                async with engine.begin() as other:
+                    return await confirm_refund(other, alice, proposal['proposal_id'], True)
+            except RefundUnavailable:
+                return None
+        pending = asyncio.create_task(confirm())
+        try:
+            await asyncio.sleep(0.1)
+            assert not pending.done()
+        finally:
+            await transaction.commit()
+        assert await pending is None
+    async with engine.connect() as conn:
+        assert (await conn.execute(text('SELECT count(*) FROM mock_refunds WHERE order_id=:id'),
+                                   {'id': orders['damaged']})).scalar_one() == 0
+
+
+async def test_confirmation_rechecks_session_expiry_after_lock_wait(shop):
+    engine, _, orders, (alice, _, _) = shop
+    async with engine.begin() as conn:
+        proposal = await propose_refund(conn, alice, orders['damaged'], 'damaged')
+    async with engine.connect() as conn:
+        transaction = await conn.begin()
+        # The uncommitted row remains locked; setting it safely in the past
+        # avoids relying on synchronized database and application clocks.
+        await conn.execute(text('''UPDATE mock_sessions SET expires_at=clock_timestamp()-interval '5 seconds'
+            WHERE token_digest=:digest'''), {'digest': hashlib.sha256(alice.encode()).hexdigest()})
+        async def confirm():
+            try:
+                async with engine.begin() as other:
+                    return await confirm_refund(other, alice, proposal['proposal_id'], True)
+            except RefundUnavailable:
+                return None
+        pending = asyncio.create_task(confirm())
+        try:
+            await asyncio.sleep(0.1)
+            assert not pending.done()
+        finally:
+            await transaction.commit()
+        assert await pending is None
+    async with engine.connect() as conn:
+        assert (await conn.execute(text('SELECT count(*) FROM mock_refunds WHERE order_id=:id'),
+                                   {'id': orders['damaged']})).scalar_one() == 0
+
+
+async def test_gateway_claim_requires_expected_verified_identity(shop):
+    engine, _, _, (alice, _, _) = shop
+    digest = hashlib.sha256(alice.encode()).hexdigest()
+    async with engine.connect() as conn:
+        session = (await conn.execute(text('SELECT id,customer_id FROM mock_sessions WHERE token_digest=:digest'),
+                                      {'digest': digest})).one()
+    with pytest.raises(RefundUnavailable):
+        async with engine.begin() as conn:
+            await claim_gateway_call(conn, alice, identity=(uuid4(), session.customer_id, session.id))
+    async with engine.connect() as conn:
+        assert (await conn.execute(text('SELECT gateway_calls FROM mock_sessions WHERE id=:id'),
+                                   {'id': session.id})).scalar_one() == 0
+
+
+async def test_proposal_and_confirmation_require_expected_team(shop):
+    engine, _, orders, (alice, _, _) = shop
+    with pytest.raises(RefundUnavailable):
+        async with engine.begin() as conn:
+            await propose_refund(conn, alice, orders['damaged'], 'damaged', expected_team=uuid4())
+    async with engine.begin() as conn:
+        proposal = await propose_refund(conn, alice, orders['damaged'], 'damaged')
+    with pytest.raises(RefundUnavailable):
+        async with engine.begin() as conn:
+            await confirm_refund(conn, alice, proposal['proposal_id'], True, expected_team=uuid4())
+    async with engine.connect() as conn:
+        assert (await conn.execute(text('SELECT count(*) FROM mock_refunds WHERE order_id=:id'),
+                                   {'id': orders['damaged']})).scalar_one() == 0
+
+
 async def test_concurrent_proposals_cannot_refund_the_same_order_twice(shop):
     engine, now, orders, (alice, _, second_session) = shop
     async with engine.begin() as conn:

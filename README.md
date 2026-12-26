@@ -4,6 +4,8 @@ Local OpenAI-compatible chat gateway with Anthropic and Google Gemini. The gatew
 
 The current implementation and service boundaries are described in [ARCHITECTURE.md](ARCHITECTURE.md). General real-provider traffic remains disabled pending privacy verification and owner review.
 
+The synthetic refund playground supports temporary, process-local follow-up context and requires explicit order/reason selection and a separate refund confirmation. Context is bounded and disappears on restart; see [the conversation design](REFUND_CONVERSATION_DESIGN.md). The [deployment plan](deploy/DEPLOYMENT_PLAN.md) and loopback-only Compose template are for review, not an approved or verified live deployment.
+
 ## Feature status
 
 The local Day 1 gateway is verified with two real providers. Every public/live acceptance gate remains pending until the release is deployed and tested independently.

@@ -401,6 +401,70 @@ async def test_cache_hit_tenant_isolation_and_rpm(monkeypatch):
             assert len(calls)==2
 
 
+async def test_streamed_cache_hit_privacy_timeout_fails_closed_and_recovers(monkeypatch):
+    calls = []
+    events = [
+        {'type':'message_start','message':{'model':'test-anthropic','usage':{'input_tokens':3}}},
+        {'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':'Synthetic cached answer.'}},
+        {'type':'message_delta','delta':{'stop_reason':'end_turn'},'usage':{'output_tokens':2}},
+        {'type':'message_stop'},
+    ]
+    data = ''.join('data: '+json.dumps(event)+'\n\n' for event in events)
+    app = app_for(monkeypatch, lambda request: calls.append(1) or httpx.Response(200, text=data))
+
+    class Embedder:
+        def encode(self, value):
+            return [1.0] + [0.0] * 383
+
+    async with app.router.lifespan_context(app):
+        app.state.embedder = Embedder()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            key = await team(client, rpm=10)
+            async with app.state.engine.begin() as connection:
+                await connection.execute(text('''
+                    INSERT INTO policies(id,team_id,version,primary_model_id,strategy,allowed_models,
+                                         fallback_enabled,cache_enabled,cache_threshold,cache_ttl_seconds)
+                    SELECT :id,p.team_id,2,p.primary_model_id,p.strategy,p.allowed_models,
+                           p.fallback_enabled,true,0.950,3600
+                    FROM policies p JOIN team_keys k ON k.team_id=p.team_id
+                    WHERE k.digest=:digest AND p.version=1
+                '''), {'id':uuid4(), 'digest':key_digest(key)})
+
+            async def send():
+                return await client.post('/v1/chat/completions', headers={'Authorization':'Bearer '+key},
+                    json=payload('What is the refund policy?', temperature=0, stream=True))
+
+            first = await send()
+            assert first.status_code == 200 and first.headers['x-tomato-cache'] == 'miss'
+            original_run = app.state.privacy_pool.run
+
+            async def fail_cached_scan(function, *args, **kwargs):
+                if function == app.state.privacy.response:
+                    raise TimeoutError()
+                return await original_run(function, *args, **kwargs)
+
+            with monkeypatch.context() as scoped:
+                scoped.setattr(app.state.privacy_pool, 'run', fail_cached_scan)
+                failed = await send()
+            assert failed.status_code == 503
+            assert failed.json()['error']['code'] == 'dependency_unavailable'
+            assert 'Synthetic cached answer.' not in failed.text and '[DONE]' not in failed.text
+            assert calls == [1]
+            await app.state.trace_publisher.queue.join()
+            entries = await app.state.redis.xrange(app.state.trace_publisher.stream)
+            traces = [json.loads(fields[b'event']) for _, fields in entries]
+            trace = next(event for event in traces if event['request_id'] == failed.headers['x-request-id'])
+            assert trace['http_status'] == 503 and trace['guardrail'] == 'privacy_unavailable'
+            stages = {span['stage'] for span in trace['spans']}
+            assert {'cache_lookup', 'cache_budget', 'privacy_cache_output'} <= stages
+            from apps.trace_worker.worker import parse_event
+            assert parse_event(json.dumps(trace))['guardrail'] == 'privacy_unavailable'
+            assert 'Synthetic cached answer.' not in json.dumps(trace)
+            recovered = await send()
+            assert recovered.status_code == 200 and recovered.headers['x-tomato-cache'] == 'exact'
+            assert '[DONE]' in recovered.text and calls == [1]
+
+
 @pytest.mark.parametrize(('setting', 'error_code'), [
     ('GLOBAL_BUDGET_INR', 'budget_exceeded'),
     ('GLOBAL_TOKEN_BUDGET', 'token_budget_exceeded'),

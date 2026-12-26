@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 
 from scripts import benchmark_streaming as benchmark
+from packages.common.timing import upstream_timing
 
 
 def test_benchmark_requires_explicit_disposable_loopback(monkeypatch):
@@ -52,6 +53,17 @@ def test_client_worker_rejects_non_loopback_and_excess_clients():
         benchmark.validate_client_settings({"base": "http://127.0.0.1:8000", "count": 51})
 
 
+def test_gateway_bound_requires_complete_per_request_timing():
+    event = {"request_id": "one", "latency_ms": 100, "benchmark_stub_delay_ms": 40,
+             "benchmark_stub_chunks": 4}
+    assert benchmark.gateway_bound([event], expected_count=1, expected_ids={"one"}, expected_chunks=4)["p95"] == 60
+    assert benchmark.gateway_bound([event], expected_count=2, expected_ids={"one", "two"}, expected_chunks=4) is None
+    assert benchmark.gateway_bound([event, event], expected_count=2, expected_ids={"one", "two"}, expected_chunks=4) is None
+    assert benchmark.gateway_bound([event], expected_count=1, expected_ids={"one"}, expected_chunks=0) is None
+    assert benchmark.gateway_bound([{**event, "benchmark_stub_delay_ms": 101}],
+                                   expected_count=1, expected_ids={"one"}, expected_chunks=4) is None
+
+
 @pytest.mark.asyncio
 async def test_one_worker_override_is_limited_to_benchmark_lifespan(monkeypatch):
     original = object()
@@ -61,7 +73,9 @@ async def test_one_worker_override_is_limited_to_benchmark_lifespan(monkeypatch)
         app.state.privacy_pool = original
         yield
 
-    app = SimpleNamespace(router=SimpleNamespace(lifespan_context=lifespan), state=SimpleNamespace())
+    publisher = SimpleNamespace(submit=lambda event: None)
+    app = SimpleNamespace(router=SimpleNamespace(lifespan_context=lifespan),
+                          state=SimpleNamespace(trace_publisher=publisher))
     monkeypatch.setattr(benchmark, "create_app", lambda **kwargs: app)
     configured = benchmark.benchmark_app(1)
     async with configured.router.lifespan_context(configured):
@@ -124,3 +138,23 @@ async def test_synthetic_upstream_produces_fixed_sse(provider, monkeypatch):
                   for part in candidate["content"]["parts"]]
         assert frames[-1]["candidates"][0]["finishReason"] == "STOP"
     assert pieces == [benchmark.PART] * 4
+
+
+@pytest.mark.asyncio
+async def test_stub_sleep_metric_is_per_request_and_capped(monkeypatch):
+    async def delayed(_):
+        pass
+
+    clock = iter([0.0, .020, 1.0, 1.020, 2.0, 2.020, 3.0, 3.020])
+    monkeypatch.setattr(benchmark.asyncio, "sleep", delayed)
+    monkeypatch.setattr(benchmark, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
+    timing = {}
+    token = upstream_timing.set(timing)
+    stream = benchmark.SyntheticStream("anthropic")
+    upstream_timing.reset(token)
+    try:
+        _ = [chunk async for chunk in stream]
+    finally:
+        assert upstream_timing.get() is None
+    assert timing["benchmark_stub_delay_ms"] == pytest.approx(40)
+    assert timing["benchmark_stub_chunks"] == 4

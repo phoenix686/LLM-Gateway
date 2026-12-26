@@ -26,6 +26,7 @@
     <section id="chat-panel" hidden>
       <div class="section-heading">
         <h2>Ask about an order</h2>
+        <button id="reset-conversation" class="secondary" type="button">New conversation</button>
         <button id="sign-out" class="secondary" type="button">Sign out</button>
       </div>
       <p>Ask a question, review any proposal, then approve or deny it. This demo only supports full refunds for eligible damaged or cancelled orders. Select an order and reason to request a proposal. Assistant replies do not confirm a refund.</p>
@@ -43,7 +44,7 @@
         <label class="checkbox"><input id="request-refund" type="checkbox"> Request a refund proposal</label>
         <button id="chat-submit" type="submit">Send message</button>
       </form>
-      <p class="history-note">The last 50 messages are shown only in this tab until refresh or sign-out. Earlier messages are not sent with new questions.</p>
+      <p class="history-note">Up to four sanitized exchanges are temporarily kept in server memory and may be sent with follow-up questions. They expire after 15 minutes of inactivity, on sign-out or session expiry, and can disappear if the service restarts. New conversation clears this context.</p>
       <div id="proposal" class="proposal" hidden>
         <h3>Confirm your decision</h3>
         <p id="proposal-details"></p>

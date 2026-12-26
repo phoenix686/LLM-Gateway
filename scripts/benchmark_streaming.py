@@ -21,6 +21,7 @@ from sqlalchemy import text
 from apps.gateway.keys import key_digest
 from apps.gateway.main import create_app
 from packages.common.cpu_pool import BoundedCpuPool
+from packages.common.timing import upstream_timing
 
 
 QUESTION = "What is the refund policy?"
@@ -46,12 +47,19 @@ def frame(obj):
 class SyntheticStream(httpx.AsyncByteStream):
     def __init__(self, provider):
         self.provider = provider
+        self.timing = upstream_timing.get()
 
     async def __aiter__(self):
         if self.provider == "anthropic":
             yield frame({"type": "message_start", "message": {"model": "test-anthropic", "usage": {"input_tokens": 10}}})
         for _ in range(4):
+            started = time.perf_counter()
             await asyncio.sleep(.01)
+            if self.timing is not None:
+                # Do not subtract event-loop scheduling delay beyond the intentional 10 ms.
+                self.timing["benchmark_stub_chunks"] = self.timing.get("benchmark_stub_chunks", 0) + 1
+                self.timing["benchmark_stub_delay_ms"] = self.timing.get("benchmark_stub_delay_ms", 0) + min(
+                    10.0, max(0.0, (time.perf_counter() - started) * 1000))
             if self.provider == "anthropic":
                 yield frame({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": PART}})
             else:
@@ -78,6 +86,20 @@ def quantiles(values):
         return None
     return {"count": len(values), "p50": round(values[math.ceil(.5 * len(values)) - 1], 2),
             "p95": round(values[math.ceil(.95 * len(values)) - 1], 2)}
+
+
+def gateway_bound(traces, *, expected_count, expected_ids, expected_chunks):
+    trace_ids = [event.get("request_id") for event in traces]
+    if (len(expected_ids) != expected_count or len(trace_ids) != expected_count
+            or set(trace_ids) != expected_ids):
+        return None
+    values = []
+    for event in traces:
+        delay = event["benchmark_stub_delay_ms"]
+        if event["benchmark_stub_chunks"] != expected_chunks or not 0 <= delay <= event["latency_ms"]:
+            return None
+        values.append(event["latency_ms"] - delay)
+    return quantiles(values) if len(values) == expected_count else None
 
 
 def working_set():
@@ -236,20 +258,31 @@ async def separate_request_group(base, key, count, chaos=False):
 def benchmark_app(privacy_workers):
     app = create_app(upstream_transport=httpx.MockTransport(upstream),
                      synthetic_models={"anthropic": "test-anthropic", "gemini": "test-gemini"})
-    if privacy_workers == 1:
-        original_lifespan = app.router.lifespan_context
+    original_lifespan = app.router.lifespan_context
 
-        @asynccontextmanager
-        async def lifespan(instance):
-            async with original_lifespan(instance):
+    @asynccontextmanager
+    async def lifespan(instance):
+        async with original_lifespan(instance):
+            original_submit = instance.state.trace_publisher.submit
+
+            def submit(event):
+                timing = upstream_timing.get()
+                event["benchmark_stub_delay_ms"] = timing.get("benchmark_stub_delay_ms", 0.0) if timing else 0.0
+                event["benchmark_stub_chunks"] = timing.get("benchmark_stub_chunks", 0) if timing else 0
+                original_submit(event)
+
+            instance.state.trace_publisher.submit = submit
+            if privacy_workers == 1:
                 pool = BoundedCpuPool(1)
                 instance.state.privacy_pool = pool
                 try:
                     yield
                 finally:
                     await pool.aclose()
+            else:
+                yield
 
-        app.router.lifespan_context = lifespan
+    app.router.lifespan_context = lifespan
     return app
 
 
@@ -268,6 +301,7 @@ async def run():
     report = {"environment": {"os": platform.platform(), "python": platform.python_version(),
                               "logical_cpus": os.cpu_count(), "clients": 50, "runs_per_scenario": 3,
                               "upstream": "in-process synthetic MockTransport; 4 delayed SSE chunks, 10 ms each",
+                              "gateway_bound": "per-request middleware time minus only observed intentional stub sleeps, capped at 10 ms each; includes stub processing and downstream backpressure, excludes ingress before middleware",
                               "output_characters": 4 * len(PART),
                               "privacy_workers": privacy_workers,
                               "load_generator": "separate process on the same host; loopback TCP clients",
@@ -316,6 +350,7 @@ async def run():
                     entries = await app.state.redis.xrange(app.state.trace_publisher.stream)
                     traces = [json.loads(data[b"event"]) for _, data in entries]
                     traces = [event for event in traces if event.get("request_id") in ids]
+                    expected_chunks = 0 if scenario == "hit" else 4
                     stage = {}
                     for event in traces:
                         for span in event.get("spans", []):
@@ -333,6 +368,14 @@ async def run():
                                   "e2e_ms": quantiles([item["e2e_ms"] for item in results]),
                                   "ttft_ms": quantiles([item["ttft_ms"] for item in results if item["ttft_ms"] is not None]),
                                   "trace_count": len(traces),
+                                  "gateway_plus_stub_upper_bound_ms": gateway_bound(
+                                      traces, expected_count=50, expected_ids=ids, expected_chunks=expected_chunks),
+                                  "invalid_stub_timing_count": sum(
+                                      not 0 <= event["benchmark_stub_delay_ms"] <= event["latency_ms"]
+                                      for event in traces),
+                                  "incomplete_stub_timing_count": sum(
+                                      event["benchmark_stub_chunks"] != expected_chunks
+                                      for event in traces),
                                   "residual_ms": quantiles([event["residual_elapsed_ms"] for event in traces]),
                                   "stages_ms": {name: quantiles(values) for name, values in stage.items()},
                                   "results": results, "traces": traces}

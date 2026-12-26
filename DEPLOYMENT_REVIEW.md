@@ -53,3 +53,16 @@ Final-revision hosted CI and a fresh uncached image, independent accessibility
 and external-client checks, backup/restore, live operations and separately
 approved provider/evaluation runs are not established by this proposal. The
 specified gateway-only 50-client latency target also remains unverified.
+
+## Synthetic demo login preparation
+
+The existing `scripts.provision_refund_demo` provisions a synthetic customer and
+orders from operator-provided environment values; it does not print the password.
+The playground issues one-hour session tokens and supports logout. These are
+local-only mechanics, not an approved public reviewer account: the provisioner
+does not enforce an account expiration or an automatic end-of-demo revocation,
+and operator access, distribution, cleanup and monitoring are not decided.
+Before a public demo, approve and implement or operationally enforce a
+time-limited identity, private credential delivery, revocation of active
+sessions, data cleanup and a named owner; verify them on the actual deployment.
+Do not use a shared administrative or provider credential as a demo login.

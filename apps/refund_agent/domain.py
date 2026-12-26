@@ -48,28 +48,39 @@ async def create_session(connection, customer_id, *, team_id=None, now=None):
     return token
 
 
-async def _session(connection, token, now):
-    session = (await connection.execute(text('''
-        SELECT id, customer_id, team_id FROM mock_sessions
+async def _session(connection, token, now, *, lock=False):
+    query = '''
+        SELECT id, customer_id, team_id, expires_at FROM mock_sessions
         WHERE token_digest=:digest AND expires_at>:now AND revoked_at IS NULL
-    '''), {'digest': _digest(token), 'now': now})).mappings().one_or_none()
+    '''
+    if lock:
+        query += ' FOR SHARE'
+    session = (await connection.execute(text(query),
+        {'digest': _digest(token), 'now': now})).mappings().one_or_none()
     if session is None:
         raise RefundUnavailable()
     return session
 
 
-async def authenticate_session(connection, token):
-    return await _session(connection, token, _now(None))
+async def authenticate_session(connection, token, *, lock=False):
+    session = await _session(connection, token, _now(None), lock=lock)
+    if lock and session['expires_at'] <= _now(None):
+        raise RefundUnavailable()
+    return session
 
 
-async def claim_gateway_call(connection, token, *, now=None, limit=16):
+async def claim_gateway_call(connection, token, *, now=None, limit=16, identity=None):
     """Reserve one bounded gateway call before dispatch; interrupted calls stay counted."""
     now = _now(now)
-    session_id = (await connection.execute(text('''
+    query = '''
         UPDATE mock_sessions SET gateway_calls=gateway_calls+1
         WHERE token_digest=:digest AND expires_at>:now AND revoked_at IS NULL AND gateway_calls<:limit
-        RETURNING id
-    '''), {'digest': _digest(token), 'now': now, 'limit': limit})).scalar_one_or_none()
+    '''
+    params = {'digest': _digest(token), 'now': now, 'limit': limit}
+    if identity is not None:
+        query += ' AND team_id=:team AND customer_id=:customer AND id=:session'
+        params.update({'team': identity[0], 'customer': identity[1], 'session': identity[2]})
+    session_id = (await connection.execute(text(query + ' RETURNING id'), params)).scalar_one_or_none()
     if session_id is None:
         raise RefundUnavailable()
     return session_id
@@ -122,11 +133,18 @@ async def check_refund(connection, token, order_id, reason, *, now=None):
     return {'eligible': eligible, 'amount_paise': order['paid_paise'] if eligible else None}
 
 
-async def propose_refund(connection, token, order_id, reason, *, now=None):
+async def propose_refund(connection, token, order_id, reason, *, now=None, expected_team=None):
     """Create a full-refund proposal after a caller supplies the customer's stated reason."""
+    live_clock = now is None
     now = _now(now)
-    session = await _session(connection, token, now)
+    session = await _session(connection, token, now, lock=True)
+    if expected_team is not None and session['team_id'] != expected_team:
+        raise RefundUnavailable()
     order = await _order(connection, session['customer_id'], order_id, lock=True)
+    if live_clock:
+        now = _now(None)
+        if session['expires_at'] <= now:
+            raise RefundUnavailable()
     refunded = (await connection.execute(text(
         'SELECT 1 FROM mock_refunds WHERE order_id=:order_id'), {'order_id': order_id})).scalar_one_or_none()
     if refunded or not _eligible(order, reason, now):
@@ -141,21 +159,29 @@ async def propose_refund(connection, token, order_id, reason, *, now=None):
         VALUES (:id, :session, :order_id, :amount, :reason, :hash, :expires)
     '''), {'id': proposal_id, 'session': session['id'], 'order_id': order_id,
            'amount': amount, 'reason': reason, 'hash': proposal_hash, 'expires': expires})
-    return {'proposal_id': proposal_id, 'order_id': order_id, 'amount_paise': amount, 'expires_at': expires}
+    return {'proposal_id': proposal_id, 'order_id': order_id, 'reason': reason,
+            'amount_paise': amount, 'expires_at': expires}
 
 
-async def confirm_refund(connection, token, proposal_id, approve, *, now=None):
+async def confirm_refund(connection, token, proposal_id, approve, *, now=None, expected_team=None):
     """Apply a trusted explicit decision, atomically and at most once per order."""
     if type(approve) is not bool:
         raise ValueError('An explicit boolean decision is required')
+    live_clock = now is None
     now = _now(now)
-    session = await _session(connection, token, now)
+    session = await _session(connection, token, now, lock=True)
+    if expected_team is not None and session['team_id'] != expected_team:
+        raise RefundUnavailable()
     proposal = (await connection.execute(text('''
         SELECT * FROM mock_refund_proposals
         WHERE id=:id AND session_id=:session FOR UPDATE
     '''), {'id': proposal_id, 'session': session['id']})).mappings().one_or_none()
     if proposal is None:
         raise RefundUnavailable()
+    if live_clock:
+        now = _now(None)
+        if session['expires_at'] <= now:
+            raise RefundUnavailable()
     expected_hash = _proposal_hash(session['id'], proposal['order_id'], proposal['amount_paise'],
                                    proposal['reason'], proposal['expires_at'])
     if not secrets.compare_digest(proposal['proposal_hash'], expected_hash):
@@ -177,6 +203,10 @@ async def confirm_refund(connection, token, proposal_id, approve, *, now=None):
         '''), {'id': proposal_id, 'now': now})
         return {'status': 'DENIED'}
     order = await _order(connection, session['customer_id'], proposal['order_id'], lock=True)
+    if live_clock:
+        now = _now(None)
+        if session['expires_at'] <= now or proposal['expires_at'] <= now:
+            raise RefundUnavailable()
     refunded = (await connection.execute(text(
         'SELECT 1 FROM mock_refunds WHERE order_id=:order_id'),
         {'order_id': order['id']})).scalar_one_or_none()

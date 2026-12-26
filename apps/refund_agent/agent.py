@@ -1,8 +1,11 @@
 """Bounded read-only tool loop through the configured OpenAI-compatible gateway."""
 import json
+from uuid import UUID
+
+from sqlalchemy import text
 
 from apps.refund_agent.domain import (
-    RefundUnavailable, check_refund, claim_gateway_call, get_order, session_correlation,
+    RefundUnavailable, authenticate_session, check_refund, claim_gateway_call, get_order, session_correlation,
 )
 
 SYSTEM = (
@@ -33,7 +36,21 @@ class AgentOrderUnavailable(Exception):
     """The model did not reference a customer-selected order."""
 
 
-async def _tool(engine, token, call, order_id, reason):
+async def _settled(engine, session_id, result):
+    try:
+        request_id = UUID(result._request_id)
+    except (AttributeError, TypeError, ValueError):
+        raise AgentFailure() from None
+    async with engine.connect() as conn:
+        statuses = (await conn.execute(text('''SELECT a.status FROM usage_attempts a
+            JOIN mock_sessions s ON s.team_id=a.team_id
+            WHERE a.request_id=:request_id AND s.id=:session_id'''),
+            {'request_id': request_id, 'session_id': session_id})).scalars().all()
+    if statuses != ['SETTLED']:
+        raise AgentFailure()
+
+
+async def _tool(engine, token, call, order_id, reason, identity):
     if call.type != 'function' or call.function.name not in {
         'get_order', 'check_refund_eligibility', 'calculate_refund',
     }:
@@ -48,6 +65,9 @@ async def _tool(engine, token, call, order_id, reason):
         return {'error': 'Order unavailable'}
     try:
         async with engine.begin() as conn:
+            session = await authenticate_session(conn, token, lock=True)
+            if (session['team_id'], session['customer_id'], session['id']) != identity:
+                raise RefundUnavailable()
             if call.function.name == 'get_order':
                 result = await get_order(conn, token, order_id)
                 return {'reference': SELECTED_ORDER, 'status': result['status'],
@@ -60,20 +80,26 @@ async def _tool(engine, token, call, order_id, reason):
         return {'error': 'Order unavailable'}
 
 
-async def run_agent(engine, client, token, message, *, model, order_id=None, reason=None):
+async def run_agent(engine, client, token, message, *, model, max_tokens, history, prepare, check, identity,
+                    order_id=None, reason=None):
     if order_id is not None:
         message += '\nCustomer-selected order reference: ' + SELECTED_ORDER
     if reason is not None:
         message += '\nCustomer-selected reason: ' + reason
-    messages = [{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': message}]
+    messages = [{'role': 'system', 'content': SYSTEM}, *history, {'role': 'user', 'content': message}]
     tool_count = 0
     for _ in range(4):
+        messages = await prepare(messages)
         async with engine.begin() as conn:
-            session_id = await claim_gateway_call(conn, token)
+            session_id = await claim_gateway_call(conn, token, identity=identity)
+        check()
         result = await client.chat.completions.create(
-            model=model, messages=messages, tools=TOOLS, max_tokens=512,
-            extra_headers={'X-Tomato-Session-ID': session_correlation(session_id)},
+            model=model, messages=messages, tools=TOOLS, max_tokens=max_tokens,
+            extra_headers={'X-Tomato-Session-ID': session_correlation(session_id),
+                           'X-Tomato-Single-Attempt': 'true'},
         )
+        await _settled(engine, session_id, result)
+        check()
         if len(result.choices) != 1:
             raise AgentFailure()
         choice = result.choices[0]
@@ -94,7 +120,7 @@ async def run_agent(engine, client, token, message, *, model, order_id=None, rea
             for call in calls
         ]})
         for call in calls:
-            data = await _tool(engine, token, call, order_id, reason)
+            data = await _tool(engine, token, call, order_id, reason, identity)
             if data.get('error') == 'Order unavailable':
                 raise AgentOrderUnavailable()
             messages.append({'role': 'tool', 'tool_call_id': call.id,

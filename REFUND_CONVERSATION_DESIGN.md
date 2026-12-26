@@ -1,25 +1,32 @@
-# Proposed refund conversation context
+# Refund conversation context
 
-**Status: proposed for owner review; not implemented or approved.** The current
-playground displays a tab-only transcript but sends no prior conversation with a
-new request. Its existing synthetic-only, full-refund and explicit-confirmation
-boundaries remain unchanged.
+**Status: owner-approved for local synthetic use; implemented in one process.**
+Real-provider retention terms and general provider traffic remain unapproved.
 
-## Proposed scope and lifetime
+## Scope and lifetime
 
 Keep sanitized conversational text in memory, keyed by the authenticated
 team, customer and refund-session identity, never by a browser-supplied identity.
-Proposed limits are the newest four complete user/assistant exchanges and 8 KiB
+The limits are the newest four complete user/assistant exchanges and 8 KiB
 of UTF-8 text per session, including role framing. Evict whole oldest exchanges
 when necessary; reject a single exchange that cannot fit rather than silently
 truncating it. Validate the existing per-message limit separately. Expire context
 after 15 minutes of inactivity, never later than session expiry, and delete it on
-explicit reset, logout, revocation or expiry. Periodic bounded cleanup and a
-global memory cap with visible, safe rejection are needed; a read must also
-check expiration even if cleanup has not run.
+explicit reset, logout, revocation or expiry. Reads check expiration immediately;
+a 10-second cleanup also checks revoked sessions. If that check cannot reach
+the database, it clears the process-local contexts. Existing in-flight requests
+may already have been sent and cannot be recalled.
+
+The process reserves a slot for each active or retained session, capped at 256
+slots. Each can retain at most 8 KiB of JSON-framed UTF-8 exchanges, so retained
+content is at most 2 MiB per process, plus bounded Python object overhead. Slots
+are rejected when full rather than evicting another customer's conversation.
+The cap is deliberately small for a single synthetic demonstration process; it
+is not an RSS limit. At most one additional waiter per session waits up to two
+seconds; other concurrent requests fail safely.
 
 A restart or process replacement loses context. Multiple processes require
-session affinity or a separately reviewed shared design; this proposal does not
+session affinity or a separately reviewed shared design; this design does not
 assume affinity is reliable. Persistent or shared storage requires separate
 owner approval of encryption, access, retention and deletion. Reset affects
 conversation context, not the refund ledger or already decided proposals.
@@ -59,13 +66,25 @@ without retaining half an exchange or replaying a possibly sent request. Session
 revocation is authoritative for subsequent dispatch even if in-memory cleanup
 fails; an already sent provider request cannot be recalled.
 
-## Required review and tests before implementation
+Gateway-call claims bind the verified team, customer and session. Read-only tool
+execution revalidates the same identity while holding a session share lock.
+Proposal and confirmation transactions also lock the session and verify its
+team; they recheck expiry after lock waits before a refund can be written.
 
-Owner review must approve the limits, reset behavior, memory bound and
-multi-instance behavior. Tests must cover tenant/customer/session isolation;
-expiry, logout, revocation and reset during an in-flight turn; scanner and policy
-changes; synthetic sensitive text and injection attempts; whole-turn eviction,
-byte and token limits; reservation accounting; failure and cancellation;
-restart loss; and attempts to bypass selection, eligibility or explicit
-confirmation. Verify provider requests, traces, cache and logs with synthetic
-markers; do not infer provider retention settings from local tests.
+## Verification and outstanding review
+
+`tests/test_refund_conversation.py` exercises bounds, expiry, reset, isolation
+and bounded waiting. `tests/test_refund_playground.py` uses the real local
+application and gateway with mock upstreams to exercise follow-up, cache bypass,
+policy and scanner failure, cancellation, concurrent turns, in-flight
+invalidation and synthetic-marker checks. Domain tests cover explicit decisions
+and idempotency. These checks do not prove complete scanner recall, provider
+retention, multi-process behavior, production deletion, or live-provider safety.
+
+## Decisions requiring owner review
+
+- Approve provider retention terms and the residual risk that local scanning
+  misses sensitive text before any real-provider use.
+- Approve and design any multi-process or durable/shared deployment separately.
+- Verify production deletion, operational controls and reviewer access before
+  deployment or general traffic. Explicit refund confirmation remains mandatory.

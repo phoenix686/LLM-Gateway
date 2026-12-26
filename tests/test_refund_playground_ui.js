@@ -31,6 +31,7 @@ function setup() {
   let expired = false;
   let unavailable = false;
   let proposal = null;
+  let resetUnavailable = false;
   const document = {
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, new Element());
@@ -43,6 +44,7 @@ function setup() {
     calls.push({ url, options });
     if (url === '/api/playground/chat' && expired) return { ok: false, status: 401, json: async () => ({}) };
     if (url === '/api/playground/chat' && unavailable) return { ok: false, status: 503, json: async () => ({}) };
+    if (url === '/api/playground/reset' && resetUnavailable) return { ok: false, status: 503, json: async () => ({}) };
     if (url === '/api/playground/confirm') return { ok: false, status: 409, json: async () => ({}) };
     const data = url.endsWith('/session') ? { token: 'demo_synthetic' }
       : url.endsWith('/orders') ? { items: [{ id: '12345678-0000-0000-0000-000000000000',
@@ -54,9 +56,29 @@ function setup() {
   const script = fs.readFileSync(path.join(__dirname, '..', 'apps', 'refund_agent', 'static', 'app.js'), 'utf8');
   vm.runInNewContext(script, { document, fetch, AbortController, setTimeout, clearTimeout, Date });
   return { document, calls, expire() { expired = true; }, makeUnavailable() { unavailable = true; },
+    failReset() { resetUnavailable = true; },
     createProposal() { proposal = { proposal_id: 'p1', amount_paise: 12345,
-      order_id: 'synthetic-order', expires_at: '2027-01-01T00:00:00Z' }; } };
+      order_id: 'synthetic-order', reason: 'damaged', expires_at: '2027-01-01T00:00:00Z' }; } };
 }
+
+test('reset clears the visible transcript and blocks chat if server reset fails', async () => {
+  const { document, calls, failReset } = setup();
+  const get = id => document.getElementById(id);
+  const event = { preventDefault() {}, submitter: new Element() };
+  await get('login-form').listeners.submit(event);
+  get('message').value = 'First question';
+  await get('chat-form').listeners.submit(event);
+  await get('reset-conversation').listeners.click();
+  assert.equal(get('reply').children.length, 0);
+  assert.match(get('notice').textContent, /cleared/i);
+  failReset();
+  await get('reset-conversation').listeners.click();
+  assert.equal(get('chat-submit').disabled, true);
+  get('message').value = 'Blocked question';
+  await get('chat-form').listeners.submit(event);
+  assert.equal(calls.filter(call => call.url.endsWith('/chat')).length, 1);
+  assert.match(get('notice').textContent, /sign out/i);
+});
 
 test('general questions need no order and proposals require explicit selections', async () => {
   const { document, calls } = setup();

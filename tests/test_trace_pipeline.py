@@ -37,6 +37,16 @@ async def test_invalid_trace_uuid_and_deep_json_fail_safely():
         parse_event('[' * 1500 + ']' * 1500)
 
 
+async def test_cache_hit_timing_stages_are_accepted_by_trace_worker():
+    event = {'event_id': str(uuid4()), 'request_id': str(uuid4()), 'team_id': None,
+             'http_status': 200, 'provider': None, 'cache_kind': 'exact', 'fallback_count': 0,
+             'latency_ms': 2.0, 'started_at': '2026-01-01T00:00:00+00:00',
+             'finished_at': '2026-01-01T00:00:00+00:00',
+             'spans': [{'stage': stage, 'start_offset_ms': 0, 'duration_ms': 1}
+                       for stage in ('cache_budget', 'privacy_cache_output')]}
+    assert len(parse_event(json.dumps(event))['spans']) == 2
+
+
 async def test_publisher_is_bounded_and_counts_drops():
     publisher = TracePublisher(None, 'unused', capacity=1)
     publisher.submit({'event_id': 'first'})

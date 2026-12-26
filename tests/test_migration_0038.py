@@ -144,7 +144,7 @@ async def test_0038_upgrades_existing_sessions_and_attempts(monkeypatch):
                 response = await client.get('/api/playground/orders',
                                             headers={'Authorization': 'Bearer ' + new_token})
                 assert response.status_code == 200
-                assert [item['id'] for item in response.json()['items']] == [str(order)]
+                assert response.json()['items'] == []
                 response = await client.post('/api/playground/confirm',
                                              headers={'Authorization': 'Bearer ' + new_token},
                                              json={'proposal_id': str(proposal), 'approve': True})

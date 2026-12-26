@@ -197,7 +197,7 @@ async def test_pinned_matrix_runs_through_gateway_and_interruption_is_not_replay
             async with app.state.engine.begin() as conn:
                 rows = (await conn.execute(text('SELECT model_id,status,score,cost_inr,usage_source FROM eval_results WHERE run_id=:id'),
                                            {'id': run})).mappings().all()
-                assert len(rows) == 4 and all(row['status'] == 'COMPLETED' for row in rows)
+                assert len(rows) == 4 and all(row['status'] == 'COMPLETED' for row in rows), rows
                 assert all(row['score']['correct'] == (row['model_id'] == 'test-anthropic') for row in rows)
                 assert all(row['cost_inr'] is not None and row['usage_source'] == 'provider_reported' for row in rows)
                 assert (await conn.execute(text('SELECT status FROM eval_runs WHERE id=:id'), {'id': run})).scalar_one() == 'COMPLETED'

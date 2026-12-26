@@ -166,10 +166,11 @@ class RequestContext:
     service_purpose: str = 'interactive'
     initial_model_id: str | None = None
     repairing: bool = False
+    single_attempt: bool = False
 
 
 async def admit(app, *, team_id, key_id, rpm, body, chaos, namespace, request_id, service_purpose='interactive',
-                policy_version=None, session_ref=None):
+                policy_version=None, session_ref=None, single_attempt=False):
     if app.state.financial_paused or await app.state.redis.get(f"{namespace}:accounting:paused"):
         raise AdmissionRejected(503, "dependency_unavailable", "Financial reconciliation required")
     now = asyncio.get_running_loop().time()
@@ -241,7 +242,7 @@ async def admit(app, *, team_id, key_id, rpm, body, chaos, namespace, request_id
     return RequestContext(app, team_id, body, routing, request, now + (60 if request.stream else 30),
                           leases, namespace, chaos, global_limit, global_tokens, UUID(request_id), price_as_of,
                           price_tiers, session_ref=session_ref, service_purpose=service_purpose,
-                          initial_model_id=routing.models[0].candidate.model_id)
+                          initial_model_id=routing.models[0].candidate.model_id, single_attempt=single_attempt)
 
 
 async def reserve(context, selected):
@@ -428,7 +429,7 @@ def _schedule(context):
         models = [model for model in models if model.candidate.provider != context.chaos]
     if not models:
         return []
-    if context.service_purpose != 'interactive':
+    if context.service_purpose != 'interactive' or context.single_attempt:
         return models[:1]
     # One retry on the primary, then prefer an independent provider.
     alternate = next((model for model in models[1:]

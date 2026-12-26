@@ -2,6 +2,9 @@
 
 let token = null;
 let proposalId = null;
+let conversationEpoch = 0;
+let contextBlocked = false;
+let turnPending = false;
 const element = id => document.getElementById(id);
 
 async function request(path, options = {}) {
@@ -22,7 +25,7 @@ async function request(path, options = {}) {
         }
         throw new Error(message);
       }
-      if (response.status === 503) throw new Error('The service or provider is unavailable. Try again later.');
+      if (response.status === 503) throw new Error('The service or provider is unavailable. The request outcome may be unknown; check before trying again.');
       if (response.status === 409 && path === '/api/playground/confirm') {
         throw new Error('This proposal is unavailable. It may have expired or already been decided; request a new proposal if needed.');
       }
@@ -61,6 +64,9 @@ function updateSelectedOrderLabel() {
 }
 
 function signOut(revoke = true) {
+  conversationEpoch += 1;
+  contextBlocked = false;
+  turnPending = false;
   const previous = token;
   token = null;
   proposalId = null;
@@ -87,6 +93,26 @@ function signOut(revoke = true) {
 }
 
 element('sign-out').addEventListener('click', () => signOut());
+element('reset-conversation').addEventListener('click', async () => {
+  const activeToken = token;
+  const epoch = ++conversationEpoch;
+  contextBlocked = true;
+  element('chat-submit').disabled = true;
+  element('reply').textContent = '';
+  element('notice').textContent = 'Clearing conversation…';
+  try {
+    await request('/api/playground/reset', { method: 'POST' });
+    if (token === activeToken && conversationEpoch === epoch) {
+      contextBlocked = false;
+      element('chat-submit').disabled = turnPending;
+      element('notice').textContent = 'Conversation cleared.';
+    }
+  } catch (error) {
+    if (token === activeToken && conversationEpoch === epoch) {
+      element('notice').textContent = 'Could not clear server context. Sign out and sign in again.';
+    }
+  }
+});
 for (const id of ['order', 'reason']) {
   element(id).addEventListener('change', () => {
     if (id === 'order') updateSelectedOrderLabel();
@@ -136,6 +162,7 @@ element('login-form').addEventListener('submit', async event => {
 
 element('chat-form').addEventListener('submit', async event => {
   event.preventDefault();
+  if (contextBlocked || turnPending) return;
   element('notice').textContent = '';
   const wantsRefund = element('request-refund').checked;
   const order = element('order').value;
@@ -149,7 +176,9 @@ element('chat-form').addEventListener('submit', async event => {
   element('proposal').hidden = true;
   proposalId = null;
   const activeToken = token;
+  const epoch = conversationEpoch;
   const button = event.submitter;
+  turnPending = true;
   button.disabled = true;
   for (const id of ['order', 'reason', 'message', 'request-refund']) element(id).disabled = true;
   const message = element('message').value;
@@ -162,21 +191,22 @@ element('chat-form').addEventListener('submit', async event => {
         reason: reason || null, request_refund: wantsRefund,
       }),
     });
-    if (token !== activeToken) return;
+    if (token !== activeToken || conversationEpoch !== epoch) return;
     element('notice').textContent = '';
     element('message').value = '';
     addMessage('Assistant', data.reply);
     if (data.proposal) {
       proposalId = data.proposal.proposal_id;
       element('proposal-details').textContent =
-        `Refund ₹${(data.proposal.amount_paise / 100).toFixed(2)} for order ${data.proposal.order_id}. Expires ${new Date(data.proposal.expires_at).toLocaleString()}.`;
+        `Refund ₹${(data.proposal.amount_paise / 100).toFixed(2)} for order ${data.proposal.order_id}. Reason: ${data.proposal.reason}. Expires ${new Date(data.proposal.expires_at).toLocaleString()}.`;
       element('proposal').hidden = false;
     }
   } catch (error) {
-    if (token === activeToken) showError(error);
+    if (token === activeToken && conversationEpoch === epoch) showError(error);
   } finally {
     if (token === activeToken || token === null) {
-      button.disabled = false;
+      turnPending = false;
+      button.disabled = contextBlocked;
       for (const id of ['order', 'reason', 'message', 'request-refund']) element(id).disabled = false;
     }
   }

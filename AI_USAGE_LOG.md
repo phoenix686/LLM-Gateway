@@ -1,4 +1,5 @@
 # AI usage log
+- 26 Dec 2026: Codex prepared a default-off server-side synthetic-demo release switch with bounded gateway budget and issuance settings. Local verification and open release gaps are recorded in docs/status.md. No provider call or deployment was made.
 - 26 Dec 2026: Codex labelled the refund playground and README synthetic data only and documented scanner and budget limitations. The owner declined browser access to inspect provider account settings, which remain unverified. No provider traffic or deployment was enabled.
 - 26 Dec 2026: At the owner's request, Codex removed the two standalone refund Markdown documents and retained their essential implementation limits and real-provider approval requirements in README. The documents remain recoverable from Git history.
 - 26 Dec 2026: Codex reviewed the tracked file inventory and submission documentation, removed a duplicated refund setup paragraph, and corrected obsolete README claims about conversation history. This was a documentation review, not a complete dead-code audit or live submission verification.

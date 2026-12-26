@@ -44,3 +44,17 @@ async def test_partial_start_disposes_engine(monkeypatch):
         async with app.router.lifespan_context(app):
             pytest.fail("startup unexpectedly succeeded")
     assert disposed==[True]
+
+
+@pytest.mark.asyncio
+async def test_synthetic_demo_requires_explicit_bounded_budgets(monkeypatch):
+    import os
+    if not os.getenv('RUN_LOCAL_INFRA_TESTS'):
+        pytest.skip('requires local PostgreSQL and Redis')
+    monkeypatch.setenv('SYNTHETIC_DEMO_ENABLED', 'true')
+    monkeypatch.setenv('GLOBAL_BUDGET_INR', '51')
+    monkeypatch.setenv('TEST_DEFAULT_BUDGET_INR', '10')
+    app = create_app()
+    with pytest.raises(RuntimeError, match='budget or issuance limits invalid'):
+        async with app.router.lifespan_context(app):
+            pytest.fail('unsafe budget unexpectedly accepted')

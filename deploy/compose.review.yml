@@ -34,6 +34,7 @@ services:
       GLOBAL_BUDGET_INR: "50"
       TEST_DEFAULT_BUDGET_INR: "10"
       ENABLE_EVAL_HOOKS: "false"
+      SYNTHETIC_DEMO_ENABLED: "false"
     volumes:
       - type: bind
         source: ./models/all-MiniLM-L6-v2

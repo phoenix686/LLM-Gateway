@@ -163,6 +163,19 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
             client = await stack.enter_async_context(httpx.AsyncClient(transport=upstream_transport,timeout=httpx.Timeout(30,connect=5),limits=httpx.Limits(max_connections=20)))
             app.state.engine,app.state.redis,app.state.http=engine,cache,client
             app.state.hooks=os.getenv('ENABLE_EVAL_HOOKS','false').lower()=='true'
+            app.state.synthetic_demo = os.getenv('SYNTHETIC_DEMO_ENABLED', 'false').lower() == 'true'
+            if app.state.synthetic_demo:
+                from decimal import Decimal, InvalidOperation
+                try:
+                    global_budget = Decimal(os.environ['GLOBAL_BUDGET_INR'])
+                    team_budget = Decimal(os.environ['TEST_DEFAULT_BUDGET_INR'])
+                    issuance_rpm = int(os.environ.get('TEST_TEAM_CREATION_RPM', '20'))
+                    if (not global_budget.is_finite() or not 0 < global_budget <= 50
+                            or not team_budget.is_finite() or not 0 < team_budget <= 10
+                            or not 1 <= issuance_rpm <= 20):
+                        raise ValueError()
+                except (KeyError, InvalidOperation, ValueError):
+                    raise RuntimeError('Synthetic demo budget or issuance limits invalid') from None
             app.state.financial_paused=False
             app.state.privacy_pool = BoundedCpuPool(2)
             app.state.embedding_pool = BoundedCpuPool(2)
@@ -322,7 +335,7 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
             await app.state.redis.ping()
         except Exception:
             return JSONResponse(status_code=503,content={'status':'not_ready'})
-        if upstream_transport is not None and app.state.providers and app.state.privacy is not None:
+        if (upstream_transport is not None or app.state.synthetic_demo) and app.state.providers and app.state.privacy is not None:
             return {'status':'ok'}
         return JSONResponse(status_code=503,content={'status':'not_ready'})
 
@@ -408,7 +421,7 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
                 return error(400,'invalid_chaos','Invalid chaos header')
             chaos=header[len('fail-provider='):]
         # Mandatory production privacy controls are implemented in the next milestone.
-        if upstream_transport is None:
+        if upstream_transport is None and not app.state.synthetic_demo:
             return error(503,'dependency_unavailable','Gateway safety controls unavailable')
         if app.state.privacy is None:
             raise PrivacyUnavailable()

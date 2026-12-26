@@ -190,3 +190,7 @@ $env:SYNTHETIC_BENCHMARK_OUTPUT = '<output-json-path>'
 ```
 
 For the one-worker comparison only, set `SYNTHETIC_BENCHMARK_PRIVACY_WORKERS=1` before the benchmark command. This affects the synthetic benchmark application only, not the normal gateway.
+
+The [multi-turn conversation design](REFUND_CONVERSATION_DESIGN.md), [real-provider refund test](REFUND_PROVIDER_TEST_PROPOSAL.md), and [deployment review](DEPLOYMENT_REVIEW.md) are proposals for owner review; they do not authorize implementation, paid calls or deployment.
+
+The dashboard exposes sanitized trace metadata and provides safe error feedback for invalid server responses. The synthetic refund playground displays readable selected order and reason labels. Local UI tests cover these behaviors; full accessibility and live deployment verification remain open.

@@ -13,9 +13,17 @@ Redis. An explicitly enabled, bounded evaluation worker is separate and off by
 default. The database and Redis have persistent named volumes and no published
 ports. Only gateway, control and refund ports bind to loopback. A separate HTTPS
 reverse proxy and firewall are required before external use; neither is supplied
-or enabled here. This is a single point of failure and places database
+or enabled here. `Caddyfile.review` sketches separate hostnames and disables
+proxy buffering for gateway streams; it has not been exercised with TLS or
+public traffic. This is a single point of failure and places database
 administration, patching, backups and recovery on the owner/operator. One refund
 process is necessary for the approved in-memory conversation design.
+
+The review template specifies a gateway global budget of INR 50 and an
+evaluator-team default of INR 10 per configured accounting period. Evaluator
+hooks remain disabled in this template until public access is reviewed. These
+values are not a provider invoice cap; uncertain and unpriced usage requires
+reconciliation. Provider account billing and retention remain unverified.
 
 Starting sizing suggestion, not verified capacity: DigitalOcean Basic bundled
 Droplet, 4 shared vCPU / 8 GiB RAM / 160 GiB disk, listed at $48/month. Weekly

@@ -31,6 +31,9 @@ services:
     env_file: ./private/gateway.env
     environment:
       LOCAL_EMBEDDING_PATH: /opt/tomato-models/all-MiniLM-L6-v2
+      GLOBAL_BUDGET_INR: "50"
+      TEST_DEFAULT_BUDGET_INR: "10"
+      ENABLE_EVAL_HOOKS: "false"
     volumes:
       - type: bind
         source: ./models/all-MiniLM-L6-v2

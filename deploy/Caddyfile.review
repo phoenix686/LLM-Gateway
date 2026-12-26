@@ -1,0 +1,13 @@
+# Review template only: configure three DNS names to the approved host.
+# Do not enable public ingress before privacy and operational verification.
+{$TOMATO_GATEWAY_HOST} {
+    reverse_proxy gateway:8000 {
+        flush_interval -1
+    }
+}
+{$TOMATO_CONTROL_HOST} {
+    reverse_proxy control:8001
+}
+{$TOMATO_REFUND_HOST} {
+    reverse_proxy refund:8002
+}

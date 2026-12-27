@@ -745,6 +745,11 @@ test('guided dataset cases support typed expected values and advanced JSON', () 
     createElementNS() { return new Element(); },
   };
   const script = fs.readFileSync(path.join(__dirname, '..', 'apps', 'control', 'static', 'app.js'), 'utf8');
+  const markup = fs.readFileSync(path.join(__dirname, '..', 'apps', 'control', 'static', 'index.html'), 'utf8');
+  const styles = fs.readFileSync(path.join(__dirname, '..', 'apps', 'control', 'static', 'style.css'), 'utf8');
+  assert.match(markup, /id="case-add" class="button-secondary"/);
+  assert.match(markup, /id="case-remove" class="button-secondary"/);
+  assert.match(styles, /\.case-actions\s*\{[^}]*flex-wrap:\s*wrap/);
   const context = vm.createContext({ document });
   vm.runInContext(script, context);
   const set = (id, value) => { document.getElementById(id).value = value; };
@@ -767,6 +772,29 @@ test('guided dataset cases support typed expected values and advanced JSON', () 
   set('dataset-cases', '{invalid');
   document.getElementById('dataset-cases').listeners.input();
   assert.match(document.getElementById('case-status').textContent, /valid JSON/);
+});
+
+test('refund navigation uses configured status and renders an unavailable message safely', async () => {
+  const elements = new Map();
+  const document = {
+    getElementById(id) { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); },
+    createElement() { return new Element(); },
+  };
+  const script = fs.readFileSync(path.join(__dirname, '..', 'apps', 'control', 'static', 'app.js'), 'utf8');
+  let payload = { available: true, url: 'https://refund.example.test', message: 'Refund Agent is available.' };
+  const fetch = async url => ({ ok: true, json: async () => { assert.equal(url, '/api/refund/status'); return payload; } });
+  const context = vm.createContext({ document, fetch, encodeURIComponent });
+  vm.runInContext(script, context);
+  context.token = 'test-session';
+  await context.loadRefundStatus();
+  assert.equal(document.getElementById('refund-nav-link').href, 'https://refund.example.test/playground');
+  assert.equal(document.getElementById('refund-nav-link').target, '_blank');
+  assert.equal(document.getElementById('refund-nav-link').rel, 'noopener noreferrer');
+  assert.equal(document.getElementById('refund-nav-status').textContent, 'Refund Agent is available.');
+  payload = { available: false, url: 'https://refund.example.test', message: 'Refund Agent is temporarily unavailable. Try again shortly.' };
+  await context.loadRefundStatus();
+  assert.equal(document.getElementById('refund-nav-link').href, 'https://refund.example.test/playground');
+  assert.match(document.getElementById('refund-nav-status').textContent, /temporarily unavailable/);
 });
 
 test('usage review loads only for the selected administrator team', async () => {

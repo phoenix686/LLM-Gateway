@@ -79,6 +79,27 @@ async function request(path, options = {}) {
   return data;
 }
 
+async function loadRefundStatus() {
+  const link = el('refund-nav-link');
+  const status = el('refund-nav-status');
+  if (!link || !status) return;
+  link.removeAttribute('href');
+  link.setAttribute('aria-disabled', 'true');
+  status.textContent = 'Checking Refund Agent…';
+  try {
+    const result = await request('/api/refund/status');
+    if (result.url) {
+      link.href = result.url + '/playground';
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.setAttribute('aria-disabled', 'false');
+    }
+    status.textContent = result.message || (result.available ? 'Available.' : 'Temporarily unavailable.');
+  } catch (_error) {
+    status.textContent = 'Refund Agent status is unavailable. Try again shortly.';
+  }
+}
+
 function message(error) {
   el('notice').textContent = error.message || 'Request failed';
 }
@@ -1196,6 +1217,9 @@ function signOut() {
     'price-input', 'price-output', 'price-cache-read', 'price-cache-5m', 'price-cache-1h', 'price-source',
     'price-effective']) el(id).value = '';
   el('refresh-status').textContent = 'Not refreshed yet';
+  const refundLink = el('refund-nav-link');
+  if (refundLink) { refundLink.removeAttribute('href'); refundLink.setAttribute('aria-disabled', 'true'); }
+  if (el('refund-nav-status')) el('refund-nav-status').textContent = 'Sign in to check availability.';
   generation++;
   teamLoad++;
   el('password').value = '';
@@ -1242,6 +1266,7 @@ el('login-form').addEventListener('submit', async event => {
     globalAdmin = actor.role === 'admin' && actor.team_id == null;
     el('login-panel').hidden = true;
     el('dashboard').hidden = false;
+    await loadRefundStatus();
     teamPage = 0;
     await loadTeams(0);
     sectionNavigation.sync();

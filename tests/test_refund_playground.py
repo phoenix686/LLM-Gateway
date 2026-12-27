@@ -710,6 +710,12 @@ async def test_playground_session_cannot_be_used_with_another_gateway_team(monke
             app.state.team_id = original
 
 
+async def test_refund_service_health_is_public_but_playground_data_requires_a_session(monkeypatch):
+    async with playground(monkeypatch) as (client, _gateway, _calls, _errors, _refs, _credentials, _orders):
+        assert (await client.get('/healthz')).json() == {'status': 'ok'}
+        assert (await client.get('/api/playground/orders')).status_code == 401
+
+
 async def test_model_cannot_read_another_customers_order(monkeypatch):
     async with playground(monkeypatch, target_other=True) as (client, gateway, calls, errors, refs, credentials, orders):
         username, _, password = credentials
@@ -1025,7 +1031,7 @@ async def test_playground_assets_are_available(monkeypatch):
     async with playground(monkeypatch) as (client, gateway, calls, errors, refs, credentials, orders):
         page = await client.get('/playground')
         script = await client.get('/playground-assets/app.js')
-        assert page.status_code == 200 and 'Synthetic orders only' in page.text
+        assert page.status_code == 200 and 'Synthetic data only.' in page.text
         assert "script-src 'self'" in page.headers['content-security-policy']
         assert script.status_code == 200 and 'textContent' in script.text
 

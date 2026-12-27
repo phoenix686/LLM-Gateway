@@ -12,6 +12,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import redis.asyncio as redis
+import httpx
 from redis.exceptions import RedisError
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -138,7 +139,7 @@ class ModelPatch(Strict):
     price: PriceVersion | None = None
 
 
-def create_app(*, privacy_factory=PrivacyScanner.load):
+def create_app(*, privacy_factory=PrivacyScanner.load, refund_health_transport=None):
     @asynccontextmanager
     async def lifespan(app):
         async with AsyncExitStack() as stack:
@@ -225,6 +226,44 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
             raise HTTPException(401, 'Invalid administrator session')
         request.state.control_actor = actor
         return actor
+
+    @app.get('/api/refund/status')
+    async def refund_status(_actor=Depends(current_actor)):
+        # The destination is operator configuration, never request input. Restrict it
+        # to a plain HTTPS origin so this probe cannot become an SSRF endpoint.
+        configured = os.getenv('REFUND_PUBLIC_URL', '').strip()
+        if not configured:
+            return {'available': False, 'url': None,
+                    'message': 'Refund Agent is not configured for this deployment.'}
+        try:
+            parsed = httpx.URL(configured)
+            if (parsed.scheme != 'https' or not parsed.host or parsed.userinfo or
+                    parsed.query or parsed.fragment or parsed.path not in ('', '/')):
+                raise ValueError('invalid refund service origin')
+        except Exception:
+            return {'available': False, 'url': None,
+                    'message': 'Refund Agent is not configured with a valid HTTPS address.'}
+        url = str(parsed).rstrip('/')
+        health_url = os.getenv('REFUND_INTERNAL_HEALTH_URL', '').strip()
+        try:
+            internal = httpx.URL(health_url)
+            if (internal.scheme != 'http' or internal.host != 'refund' or internal.port != 8002
+                    or internal.path != '/healthz' or internal.username or internal.password
+                    or internal.query or internal.fragment):
+                raise ValueError('invalid internal refund health URL')
+        except Exception:
+            return {'available': False, 'url': None,
+                    'message': 'Refund Agent health check is not configured.'}
+        try:
+            async with httpx.AsyncClient(transport=refund_health_transport, timeout=2.0,
+                                         follow_redirects=False) as client:
+                response = await client.get(health_url)
+            if response.status_code != 200:
+                raise httpx.HTTPStatusError('health check failed', request=response.request, response=response)
+        except (httpx.HTTPError, TimeoutError):
+            return {'available': False, 'url': url,
+                    'message': 'Refund Agent is temporarily unavailable. Try again shortly.'}
+        return {'available': True, 'url': url, 'message': 'Refund Agent is available.'}
 
     def require_team(actor, team, *, write=False):
         if (actor['team_id'] is not None and actor['team_id'] != team) or (write and actor['role'] != 'admin'):
@@ -680,7 +719,7 @@ def create_app(*, privacy_factory=PrivacyScanner.load):
             raise HTTPException(400, 'Invalid session reference')
         if status is not None and not 100 <= status <= 599:
             raise HTTPException(400, 'Invalid HTTP status')
-        if provider is not None and provider not in ('anthropic', 'gemini'):
+        if provider is not None and provider not in ('anthropic', 'gemini', 'groq'):
             raise HTTPException(400, 'Invalid provider')
         if cache is not None and cache not in ('miss', 'exact', 'semantic', 'bypass'):
             raise HTTPException(400, 'Invalid cache kind')

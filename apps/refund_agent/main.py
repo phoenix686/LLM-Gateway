@@ -191,6 +191,12 @@ def create_app(*, gateway_transport=None, privacy_factory=None):
     async def playground():
         return FileResponse(static / 'index.html')
 
+    @app.get('/healthz', include_in_schema=False)
+    async def health():
+        # Liveness only. Database, Redis and gateway dependencies are checked by
+        # the deployment's readiness/worker checks and are not exposed here.
+        return {'status': 'ok'}
+
     @app.post('/api/playground/session')
     async def login(body: Login, request: Request):
         address = request.client.host if request.client else 'unknown'

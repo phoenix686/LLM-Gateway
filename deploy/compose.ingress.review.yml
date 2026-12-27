@@ -1,0 +1,32 @@
+# Optional review override. Do not enable until DNS, exposure and cost approval.
+services:
+  gateway:
+    environment:
+      GLOBAL_BUDGET_INR: "50"
+      TEST_DEFAULT_BUDGET_INR: "10"
+      TEST_TEAM_CREATION_RPM: "20"
+      ENABLE_EVAL_HOOKS: "true"
+      SYNTHETIC_DEMO_ENABLED: "true"
+  control:
+    environment:
+      REFUND_INTERNAL_HEALTH_URL: http://refund:8002/healthz
+      REFUND_PUBLIC_URL: https://${TOMATO_REFUND_HOST:?Set refund DNS name}
+  ingress:
+    profiles: [ingress]
+    image: caddy:2-alpine
+    environment:
+      TOMATO_GATEWAY_HOST: ${TOMATO_GATEWAY_HOST:?Set gateway DNS name}
+      TOMATO_CONTROL_HOST: ${TOMATO_CONTROL_HOST:?Set control DNS name}
+      TOMATO_REFUND_HOST: ${TOMATO_REFUND_HOST:?Set refund DNS name}
+    volumes:
+      - ./Caddyfile.review:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    ports:
+      - "80:80"
+      - "443:443"
+    networks: [private, egress]
+    restart: unless-stopped
+volumes:
+  caddy_data: {}
+  caddy_config: {}

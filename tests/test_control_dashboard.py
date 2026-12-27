@@ -36,6 +36,35 @@ async def test_dashboard_assets_and_unauthenticated_api():
         assert (await client.get('/api/admin/metrics/breakdown', params={
             'team_id': str(uuid4()), 'start': '2026-01-01T00:00:00Z', 'end': '2026-01-02T00:00:00Z',
         })).status_code == 401
+        assert (await client.get('/api/refund/status')).status_code == 401
+
+
+async def test_refund_status_uses_public_link_and_private_health_probe(monkeypatch):
+    requested = []
+    def upstream(request):
+        requested.append(str(request.url))
+        return httpx.Response(200, json={'status': 'ok'})
+
+    app = create_app(refund_health_transport=httpx.MockTransport(upstream))
+    route = next(route for route in app.routes if getattr(route, 'path', None) == '/api/refund/status')
+    app.dependency_overrides[route.dependant.dependencies[0].call] = lambda: {'id': uuid4()}
+    monkeypatch.setenv('REFUND_PUBLIC_URL', 'https://refund.example.test')
+    monkeypatch.setenv('REFUND_INTERNAL_HEALTH_URL', 'http://refund:8002/healthz')
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://control') as client:
+        healthy = await client.get('/api/refund/status')
+        assert healthy.status_code == 200
+        assert healthy.json() == {'available': True, 'url': 'https://refund.example.test',
+                                  'message': 'Refund Agent is available.'}
+        assert requested == ['http://refund:8002/healthz']
+        monkeypatch.setenv('REFUND_PUBLIC_URL', 'http://127.0.0.1:8000')
+        invalid = await client.get('/api/refund/status')
+        assert invalid.status_code == 200 and invalid.json()['available'] is False
+        assert invalid.json()['url'] is None and len(requested) == 1
+        monkeypatch.setenv('REFUND_PUBLIC_URL', 'https://refund.example.test')
+        monkeypatch.setenv('REFUND_INTERNAL_HEALTH_URL', 'http://127.0.0.1:8000/healthz')
+        invalid_health = await client.get('/api/refund/status')
+        assert invalid_health.status_code == 200 and invalid_health.json()['available'] is False
+        assert invalid_health.json()['url'] is None and len(requested) == 1
 
 
 async def test_team_summary_uses_effective_policy_and_preserves_explicit_pointer():

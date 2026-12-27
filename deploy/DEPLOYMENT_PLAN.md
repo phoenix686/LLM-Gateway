@@ -4,6 +4,14 @@ No resource has been created and this plan is not deployment authorization.
 `compose.review.yml` is an incomplete, loopback-only preparation template, not a
 production-ready release configuration. It is not validated as a live stack.
 Do not start it on a public host until the missing controls below are reviewed.
+`compose.ingress.review.yml` provides an opt-in Caddy service and persists TLS
+state; it opens ports 80 and 443 when the ingress profile is enabled. Three DNS
+names, firewall restrictions and certificate issuance must be verified first.
+Do not enable this override on an internet-facing machine during mock tests.
+For a reserved public IPv4 address, `python deploy/sslip_hosts.py <public-ip>`
+prints the three sslip.io hostnames. These names depend on the public DNS service
+and the assigned IP; validate each DNS answer and certificate on the actual VM.
+The script does not reserve an IP, create DNS records, or provision anything.
 
 ## Proposed simple setup
 

@@ -6,7 +6,7 @@
 - **Refund demo:** [Open the refund playground](https://refund.35.208.67.190.sslip.io/playground)
 - **Gateway base URL:** `https://gateway.35.208.67.190.sslip.io/v1` (OpenAI-compatible chat completions, including streaming and tool calls)
 - **Evaluator hooks:** [`GET /api/eval/providers`](https://gateway.35.208.67.190.sslip.io/api/eval/providers) and `POST https://gateway.35.208.67.190.sslip.io/api/eval/team`
-- **MCP:** `https://mcp.35.208.67.190.sslip.io/mcp` (read-only spend analytics; reviewer token and external SDK flow are not yet verified)
+- **MCP:** `https://mcp.35.208.67.190.sslip.io/mcp` (read-only spend analytics; requires a scoped bearer token)
 
 The gateway uses Anthropic and Groq for the active demo. Gemini remains available in historical compatibility and accounting tests, not the active provider catalog. Evaluators can obtain a gateway key through the evaluator team hook. The dashboard and refund playground require separate logins; the submission form has no private credentials field, and a self-service reviewer login has not been verified. Ask the owner for approved reviewer access. Never use provider keys as gateway or dashboard credentials.
 
@@ -14,16 +14,20 @@ The gateway uses Anthropic and Groq for the active demo. Gemini remains availabl
 
 | Feature | Status | What has been verified or remains |
 | --- | --- | --- |
-| Gateway and evaluator hooks | Partial live evidence | Provider catalog returns Anthropic and Groq. Team creation and an OpenAI SDK `auto` chat succeeded against the deployed application over its internal network. External logged-out team creation and chat remain unverified. |
-| Streaming and tools | Partial | A bounded Anthropic streamed tool call succeeded after a scanner fix. Complete current-provider tool round trips remain unverified. |
-| Routing and fallback | Partial | A historical Groq-to-Anthropic fallback has a trace; both current fallback directions have not been rechecked. |
+| Gateway and evaluator hooks | Live endpoints; access flow partial | Provider catalog returns Anthropic and Groq. Team creation and an OpenAI SDK `auto` chat succeeded through the deployed application. A fresh logged-out evaluator team-creation and chat journey has not been demonstrated. |
+| Streaming and tools | Provider checks passed; refund path partial | Bounded Anthropic and Groq streams, tool calls, tool-result follow-ups and forced fallback in both directions succeeded in the recorded live checks. A refund-agent provider request later failed with a recorded uncertain attempt; see the incident notes. |
+| Routing and fallback | Live checks passed | The recorded bounded checks forced fallback in both directions. These checks do not establish general availability or provider SLA. |
 | Limits and accounting | Configured; reconciliation open | Gateway caps are ₹50 global and ₹10 per evaluator team. Five historical `UNKNOWN` reservations remain held; their estimates are not confirmed charges. |
 | Privacy and cache | Limited | Scanner and rate limits are enabled for the demo. The semantic cache is restricted to eligible requests; its correctness and scanner coverage are not guarantees. |
 | Prompts and evaluations | Partial live evidence | A small four-result synthetic run completed across Anthropic and Groq. A full v1/v2 comparison has not been completed. Thirty cases is our planned dataset size, not a requirement of the brief. |
-| Tracing and dashboard | Partial | Team-scoped trace metadata and accounting are available. Trace delivery is best effort; dashboard visualization of the recorded refund session and full accessibility testing remain unverified. |
+| Tracing and dashboard | Available; refund-session inspection partial | Team-scoped traces, metadata and ledger accounting are available. The dashboard includes **View** for trace details and **Inspect session** for linked session activity. Projection is best effort; the recorded refund session was not visually verified in the dashboard. |
 | Refund demo | Synthetic approval verified | A synthetic proposal and explicit approval completed using a mock refund mutation; no real payment occurred. Reviewer login delivery is still unresolved. |
-| MCP analytics | Partial | Public HTTPS requests without a token and with an invalid token returned 401. A scoped internal call returned a synthetic team ledger result. Public SDK initialization, tool listing/call, and the dashboard card after the latest fix remain unverified. |
+| MCP analytics | Service deployed; reviewer flow incomplete | The HTTPS route rejects missing and invalid tokens, and an authenticated internal scoped call returned synthetic ledger data. The public authenticated MCP SDK journey and dashboard card after the latest fix have not been demonstrated; reviewers do not yet have a self-service scoped token. |
 | Deployment | Live demo, availability not guaranteed | Services run on a Google Cloud VM. Trial credits and VM availability must be monitored; availability through 31 January has not been guaranteed. |
+
+### Concurrency evidence
+
+A local synthetic benchmark exercised 50 simultaneous streams per run across cache-miss, exact-hit and forced-fallback scenarios. The recorded repeat completed 450/450 streams with expected content and matching traces. It used a deterministic in-process provider stub, not Anthropic or Groq, and does not prove live-provider capacity or the gateway-only 50 ms latency target. Full measurements and host details are in [docs/status.md](docs/status.md).
 
 Detailed test results, historical failures and benchmark tables are in [docs/status.md](docs/status.md). Architecture and trade-offs are in [ARCHITECTURE.md](ARCHITECTURE.md); AI assistance is recorded in [AI_USAGE_LOG.md](AI_USAGE_LOG.md).
 
@@ -56,7 +60,7 @@ Sign in to the [control plane](https://control.35.208.67.190.sslip.io/admin). **
 ### Overview
 
 - **Requests**, **Settled spend**, **Error rate** and **p95 latency** summarize the selected team's window. Spend is from settled ledger charges; latency is in milliseconds.
-- **MCP spend insight** is currently limited to the synthetic demo team. Its refresh button requests the previous calendar day's settled spend in India time; unsettled reservations are excluded. Its end-to-end dashboard display has not been verified after the latest fix.
+- **MCP spend insight** is currently limited to the synthetic demo team. Its refresh button requests the previous calendar day's settled spend in India time; unsettled reservations are excluded. The underlying MCP service supports team-scoped tokens, but the Overview card currently uses the synthetic team's private token. The dashboard display after the latest service fix has not been confirmed.
 - **Requests over time** and **Error rate** show intervals. Selecting an interval narrows the trace window; **View chart data** exposes the values in text.
 - **Models at a glance** shows request counts by requested model; expand **Settled spend by actual model** to view ledger charges by the model that ran. These use different time bases.
 - **Gateway health** summarizes the selected team. Expand **Provider health** for gateway-wide provider state. A global administrator can expand **Trace pipeline** for reported projection health. **View all metrics** exposes the underlying summary.
@@ -65,7 +69,7 @@ Sign in to the [control plane](https://control.35.208.67.190.sslip.io/admin). **
 
 Select the team that owns the request, open **Traces**, and use the filters: HTTP status, provider (including historical Gemini), cache state, requested model and session reference. Click **Apply filters**. The table shows request ID, HTTP status, requested model, latency and start time; choose **View** to inspect a row. The selected trace shows status, outcome, model, latency, timing stages, provider attempts, token counts and known charges. Expand **View trace metadata** for the recorded metadata. Traces are intended to contain sanitized metadata, not raw conversation content; the scanner has limitations.
 
-For a refund scenario, choose the refund demo's team, find one of its requests, click **View**, then **Inspect session** if a session reference is present. Alternatively enter the 64-character session reference in the filter and click **Inspect session**. The session view shows recorded requests and traces, missing trace projections, attempts, unsettled accounting, known ledger cost, confirmed synthetic refunds and any available session-average cost per refund. A successful model response alone does not prove a refund occurred; missing projections and unknown usage can make totals incomplete. The live refund session's dashboard rendering remains unverified.
+For a refund scenario, choose the refund demo's team, find one of its requests, click **View**, then **Inspect session** if a session reference is present. Alternatively enter the 64-character session reference in the filter and click **Inspect session**. The session view shows recorded requests and traces, missing trace projections, attempts, unsettled accounting, known ledger cost, confirmed synthetic refunds and any available session-average cost per refund. A successful model response alone does not prove a refund occurred; missing projections and unknown usage can make totals incomplete. The synthetic approval and its database traces/cost were verified, but the corresponding session was not visually confirmed in the dashboard.
 
 ### Configuration, prompts and evaluations
 
@@ -81,7 +85,7 @@ Open **Refund Agent** from the dashboard or use the direct link. Sign in with a 
 
 ## MCP connection
 
-The endpoint exposes only `get_top_spending_team_yesterday`. It uses a revocable bearer token and a read-only database role. Team-scoped tokens cannot request another team's data; a separate global token is privileged and must stay private. The public demo token distribution and an external official MCP SDK initialize/list/call verification are not complete. Do not treat the endpoint as self-service reviewer access until that is resolved. The Overview card's internal token is stored privately in the control service configuration.
+The endpoint exposes only `get_top_spending_team_yesterday`. It uses a revocable bearer token and a read-only database role. Team-scoped tokens cannot request another team's data; a separate global token is privileged and must stay private. Missing and invalid-token rejection and an authenticated internal scoped call are recorded. A reviewer-facing token distribution and public official MCP SDK initialize/list/call test are still needed before calling MCP a usable reviewer feature. The Overview card's internal token is stored privately in the control service configuration.
 
 ## Local setup
 

@@ -4,6 +4,8 @@ The gateway uses FastAPI, PostgreSQL, Redis, Alembic and HTTPX. Active provider 
 
 The synthetic refund agent uses one process-local, privacy-rescanned conversation store scoped to the verified team, customer and session. It requests single-attempt gateway dispatch so uncertain sends are not replayed; refund confirmation remains a separate server-authorized action. Ledger attempts remain the accounting source of truth even if asynchronous trace projection is delayed. The live synthetic-data deployment currently runs on Google Compute Engine with HTTPS for gateway, control plane and refund service; provider requests must use synthetic data and remain subject to the configured gateway controls.
 
+The recorded local concurrency exercise used 50 simultaneous clients with a deterministic provider stub across cache-miss, exact-hit and forced-fallback cases. It completed 450/450 streams with matching traces. This is synthetic application evidence, not a live-provider capacity result or proof of the gateway-only latency target; measurements and host limitations are in `docs/status.md`.
+
 ```mermaid
 flowchart LR
   SDK[Client] --> GW[Authenticated gateway]

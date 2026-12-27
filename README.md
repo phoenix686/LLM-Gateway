@@ -9,7 +9,16 @@
 - **Evaluator hooks:** [`GET /api/eval/providers`](https://gateway.35.208.67.190.sslip.io/api/eval/providers) and `POST https://gateway.35.208.67.190.sslip.io/api/eval/team`
 - **MCP:** `https://mcp.35.208.67.190.sslip.io/mcp` (read-only spend analytics; requires a scoped bearer token)
 
-Tomato AI is an OpenAI-compatible gateway with Anthropic and Groq, policy-based routing, streaming, tool calls, fallback, privacy scanning, budgets, traces, a control plane and a synthetic refund agent. Evaluators can create a team and gateway key through the evaluator hook, then try a chat request using the example below. Dashboard and refund playground access use separate logins; contact the owner for demo login details. Never use provider keys as gateway or dashboard credentials.
+Tomato AI is an OpenAI-compatible gateway with Anthropic and Groq, policy-based routing, streaming, tool calls, fallback, privacy scanning, budgets, traces, a control plane and a synthetic refund agent. Evaluators can create a team and gateway key through the evaluator hook, then try a chat request using the example below. The dashboard and refund playground use separate logins; their credentials are in the submission form's **“What you built, in 3 lines”** field. The dashboard credential has admin access. Never use provider keys as gateway or dashboard credentials.
+
+## Reviewer access
+
+| Credential | What it opens | Where to find it | Access |
+| --- | --- | --- | --- |
+| Dashboard login | Control plane: usage, traces, prompts, evaluations and configuration | Submission form's **“What you built, in 3 lines”** field | Admin |
+| Refund login | Synthetic refund playground | Submission form's **“What you built, in 3 lines”** field | Synthetic refund demo account |
+| MCP bearer token | MCP spend analytics | [MCP connection](#mcp-connection) below | Read-only, synthetic demo team only |
+| Gateway team key | OpenAI-compatible chat endpoint | Returned when `POST /api/eval/team` creates a team | Scoped to the created team |
 
 ## Feature status
 
@@ -81,7 +90,7 @@ For a refund scenario, choose the refund demo's team, find one of its requests, 
 
 ### Refund playground
 
-Open **Refund Agent** from the dashboard or use the direct link. Sign in with a separately provisioned demo login. Select an order and a reason, enter a message, and select **Request a refund proposal** when asking for one. Review the amount and expiry, then explicitly approve or deny. Only synthetic full refunds for eligible damaged or cancelled orders are supported; the model cannot execute a refund by itself. **New conversation** clears the bounded process-local conversation context. Login and reviewer access remain separate from gateway keys.
+Open **Refund Agent** from the dashboard or use the direct link. Sign in with the refund demo login listed in the submission form's **“What you built, in 3 lines”** field. Select an order and a reason, enter a message, and select **Request a refund proposal** when asking for one. Review the amount and expiry, then explicitly approve or deny. Only synthetic full refunds for eligible damaged or cancelled orders are supported; the model cannot execute a refund by itself. **New conversation** clears the bounded process-local conversation context. Login and reviewer access remain separate from gateway keys.
 
 ## MCP connection
 

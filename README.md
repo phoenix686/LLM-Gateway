@@ -24,7 +24,7 @@ This table separates live checks from remaining acceptance work. Local tests and
 | M6 | Prompt registry and evaluation | Worker not yet verified live | No evaluation run exists in the deployment database and no eval-worker container is running. Creating a run requires an authenticated control-plane administrator session. |
 | M7 | Observability | Local implementation in progress | Metadata-only Redis trace projection and initial tenant-scoped metrics exist; full timing, failure coverage and deployment verification remain pending. |
 | M8 | Refund agent | Deployed; full journey blocked by provider response | Public playground and health routes return 200, and unauthenticated orders return 401. A live proposal request returned 503; the request was not replayed because usage is unknown. |
-| E1 | Engineering | In progress | The clone reports hosted Linux CI passed on commit `9d07b4d`; deployment and public verification remain pending. |
+| E1 | Engineering | Local regression passed; hosted CI unverified | Current local Python and JavaScript suites passed. A GitHub Actions lookup for pushed commit `23d0c3f` returned 404 through the connected GitHub API, so no hosted CI result is claimed. |
 | G1 | Admin UI | In progress | Dashboard workflows have local automated tests; visual and deployed review remain pending. |
 | G2 | Load testing | In progress | Source-clone synthetic benchmark documented below; exact gateway-only overhead and real-provider load remain unverified. |
 | G3 | Shadow traffic | Optional / planned | Sampled comparison traffic pending. |

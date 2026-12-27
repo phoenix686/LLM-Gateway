@@ -790,11 +790,15 @@ test('refund navigation uses configured status and renders an unavailable messag
   assert.equal(document.getElementById('refund-nav-link').href, 'https://refund.example.test/playground');
   assert.equal(document.getElementById('refund-nav-link').target, '_blank');
   assert.equal(document.getElementById('refund-nav-link').rel, 'noopener noreferrer');
-  assert.equal(document.getElementById('refund-nav-status').textContent, 'Refund Agent is available.');
+  assert.equal(document.getElementById('refund-nav-status').textContent, '');
+  assert.equal(document.getElementById('refund-nav-status').hidden, true);
+  assert.equal(document.getElementById('refund-nav-link')['aria-describedby'], undefined);
   payload = { available: false, url: 'https://refund.example.test', message: 'Refund Agent is temporarily unavailable. Try again shortly.' };
   await context.loadRefundStatus();
   assert.equal(document.getElementById('refund-nav-link').href, 'https://refund.example.test/playground');
   assert.match(document.getElementById('refund-nav-status').textContent, /temporarily unavailable/);
+  assert.equal(document.getElementById('refund-nav-status').hidden, false);
+  assert.equal(document.getElementById('refund-nav-link')['aria-describedby'], 'refund-nav-status');
 });
 
 test('usage review loads only for the selected administrator team', async () => {

@@ -85,6 +85,8 @@ async function loadRefundStatus() {
   if (!link || !status) return;
   link.removeAttribute('href');
   link.setAttribute('aria-disabled', 'true');
+  link.setAttribute('aria-describedby', 'refund-nav-status');
+  status.hidden = false;
   status.textContent = 'Checking Refund Agent…';
   try {
     const result = await request('/api/refund/status');
@@ -94,7 +96,13 @@ async function loadRefundStatus() {
       link.rel = 'noopener noreferrer';
       link.setAttribute('aria-disabled', 'false');
     }
-    status.textContent = result.message || (result.available ? 'Available.' : 'Temporarily unavailable.');
+    if (result.available) {
+      status.textContent = '';
+      status.hidden = true;
+      link.removeAttribute('aria-describedby');
+    } else {
+      status.textContent = result.message || 'Refund Agent is temporarily unavailable. Try again shortly.';
+    }
   } catch (_error) {
     status.textContent = 'Refund Agent status is unavailable. Try again shortly.';
   }

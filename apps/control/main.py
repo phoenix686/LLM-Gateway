@@ -24,6 +24,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from apps.control.auth import issue_session, session_digest, verify_password
+from apps.mcp_server.auth import issue_read_token
 from apps.control.body_limit import BodyLimit
 from apps.control.evaluations import EvaluationNotFound, create_dataset, create_run
 from packages.common.cpu_pool import BoundedCpuPool
@@ -121,6 +122,12 @@ class TeamPatch(Strict):
 class KeyCreate(Strict):
     purpose: str = Field(default='interactive', pattern=r'^(interactive|evaluation|shadow)$')
     rpm_limit: int | None = Field(default=None, ge=0, le=100000, strict=True)
+
+
+class MCPReadTokenCreate(Strict):
+    team_id: UUID | None = None
+    label: str = Field(min_length=1, max_length=64)
+    expires_in_days: int = Field(default=30, ge=1, le=90, strict=True)
 
 
 class PriceVersion(Strict):
@@ -340,6 +347,52 @@ def create_app(*, privacy_factory=PrivacyScanner.load, refund_health_transport=N
     async def me(actor=Depends(current_actor)):
         return {'id': str(actor['id']), 'role': actor['role'],
                 'team_id': str(actor['team_id']) if actor['team_id'] else None}
+
+    def require_global_admin(actor):
+        if actor['role'] != 'admin' or actor['team_id'] is not None:
+            raise HTTPException(403, 'Global administrator access required')
+
+    @app.get('/api/admin/mcp/tokens')
+    async def list_mcp_tokens(actor=Depends(current_actor)):
+        require_global_admin(actor)
+        async with app.state.engine.connect() as conn:
+            rows = (await conn.execute(text('''SELECT k.id,k.label,k.team_id,t.name AS team_name,
+                    k.created_at,k.expires_at,k.revoked_at
+                FROM mcp_read_tokens k LEFT JOIN teams t ON t.id=k.team_id
+                ORDER BY k.created_at DESC LIMIT 100'''))).mappings().all()
+        return {'items': [{**dict(row), 'id': str(row['id']),
+                           'team_id': str(row['team_id']) if row['team_id'] else None}
+                          for row in rows]}
+
+    @app.post('/api/admin/mcp/tokens')
+    async def create_mcp_token(body: MCPReadTokenCreate, actor=Depends(current_actor)):
+        require_global_admin(actor)
+        token, digest = issue_read_token()
+        token_id = uuid4()
+        expires_at = datetime.now(timezone.utc) + timedelta(days=body.expires_in_days)
+        async with app.state.engine.begin() as conn:
+            if body.team_id is not None:
+                exists = (await conn.execute(text('SELECT 1 FROM teams WHERE id=:team AND enabled=true'),
+                                             {'team': body.team_id})).scalar_one_or_none()
+                if exists is None:
+                    raise HTTPException(404, 'Team not found')
+            await conn.execute(text('''INSERT INTO mcp_read_tokens
+                (id,token_digest,team_id,created_by,label,expires_at)
+                VALUES (:id,:digest,:team,:actor,:label,:expires)'''),
+                {'id': token_id, 'digest': digest, 'team': body.team_id, 'actor': actor['id'],
+                 'label': body.label, 'expires': expires_at})
+        return {'id': str(token_id), 'token': token, 'team_id': str(body.team_id) if body.team_id else None,
+                'expires_at': expires_at.isoformat(), 'warning': 'Copy this token now; it cannot be retrieved again.'}
+
+    @app.post('/api/admin/mcp/tokens/{token_id}/revoke')
+    async def revoke_mcp_token(token_id: UUID, actor=Depends(current_actor)):
+        require_global_admin(actor)
+        async with app.state.engine.begin() as conn:
+            result = await conn.execute(text('''UPDATE mcp_read_tokens SET revoked_at=CURRENT_TIMESTAMP
+                WHERE id=:id AND revoked_at IS NULL'''), {'id': token_id})
+        if result.rowcount == 0:
+            raise HTTPException(404, 'MCP token not found or already revoked')
+        return {'id': str(token_id), 'revoked': True}
 
     @app.get('/api/admin/teams')
     async def list_teams(limit: int = 50, offset: int = 0, actor=Depends(current_actor)):

@@ -88,6 +88,17 @@ services:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
       gateway: {condition: service_started}
+  mcp:
+    profiles: [mcp]
+    image: tomato-release-review:local
+    command: ["python", "-m", "uvicorn", "apps.mcp_server.main:app", "--host", "0.0.0.0", "--port", "8003", "--no-access-log"]
+    env_file: ./private/mcp.env
+    environment:
+      MCP_ALLOWED_HOSTS: "mcp:8003"
+    networks: [private]
+    restart: unless-stopped
+    depends_on:
+      postgres: {condition: service_healthy}
 networks:
   private:
     internal: true

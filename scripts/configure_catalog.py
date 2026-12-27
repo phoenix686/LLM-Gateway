@@ -1,4 +1,4 @@
-"""Install explicit, versioned catalog configuration for the two verified models.
+"""Install explicit, versioned catalog configuration for the active demo models.
 
 FX is intentionally supplied by the operator with a source and timestamp.
 Without --apply this only validates and shows non-sensitive model configuration.
@@ -21,10 +21,10 @@ PROFILES = {
         "tiers": [(100000, "0.10", "0.50"), (1000000, "0.50", "2.50")],
         "quality_rank": 1,
     },
-    "gemini-2.5-flash-lite": {
-        "provider": "gemini", "context": 1048576, "output": 65536,
-        "source": "https://ai.google.dev/gemini-api/docs/pricing",
-        "tiers": [(1048576, "0.10", "0.40")],
+    "openai/gpt-oss-20b": {
+        "provider": "groq", "context": 131072, "output": 65536,
+        "source": "https://console.groq.com/docs/models",
+        "tiers": [(131072, "0.17", "0.36")],
         "quality_rank": 2,
     },
 }
@@ -64,7 +64,7 @@ async def apply(args):
             for model, profile in PROFILES.items():
                 capabilities = json.dumps({"chat":True, "stream":True, "tools":True,
                                            "signed_state_required":False, "signed_state_replay":False,
-                                           "sampling":profile["provider"] == "gemini"})
+                                           "sampling":profile["provider"] in ("gemini", "groq")})
                 await connection.execute(text("""
                     INSERT INTO models (id,provider,upstream_model_id,capabilities,enabled,
                                         context_window,max_output_tokens,latency_prior_ms,bootstrap_quality_rank)
@@ -78,7 +78,7 @@ async def apply(args):
                 for index, (ceiling, input_price, output_price) in enumerate(profile["tiers"], 1):
                     version = args.price_version * 10 + index
                     input_decimal = Decimal(input_price)
-                    cache_read = input_decimal * Decimal("0.1")
+                    cache_read = input_decimal * (Decimal("0.5") if profile["provider"] == "groq" else Decimal("0.1"))
                     cache_write_5m = input_decimal * Decimal("1.25") if profile["provider"] == "anthropic" else None
                     cache_write_1h = input_decimal * Decimal("2") if profile["provider"] == "anthropic" else None
                     row = {"model":model, "version":version, "ceiling":ceiling,

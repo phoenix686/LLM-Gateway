@@ -10,7 +10,7 @@ from packages.common.privacy import PATTERNS
 
 
 def validate_provider_model(value):
-    if (not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', value)
+    if (not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9._:/-]{1,128}', value)
             or any(pattern.search(value) for entity, pattern in PATTERNS if entity in ('SECRET','EMAIL'))):
         raise ValueError('invalid provider model')
     return value

@@ -1,6 +1,6 @@
 # Tomato AI architecture
 
-The local gateway uses FastAPI, PostgreSQL, Redis, Alembic and HTTPX. Provider adapters use the native Anthropic and Gemini HTTP APIs and expose the OpenAI-compatible chat and SSE contracts. Keys belong to the gateway; tenant identity comes from a stored key digest.
+The gateway uses FastAPI, PostgreSQL, Redis, Alembic and HTTPX. Active provider adapters use Anthropic Messages and Groq's OpenAI-compatible chat completions HTTP API; both expose the gateway's same OpenAI-compatible chat and SSE contract. Keys belong to the gateway; tenant identity comes from a stored key digest. Gemini is retained only for historical trace labels and older tests, not active dispatch.
 
 The synthetic refund agent uses one process-local, privacy-rescanned conversation store scoped to the verified team, customer and session. It requests single-attempt gateway dispatch so uncertain sends are not replayed; refund confirmation remains a separate server-authorized action. Ledger attempts remain the accounting source of truth even if asynchronous trace projection is delayed. Review-only hosting files are described in [the deployment plan](deploy/DEPLOYMENT_PLAN.md); provider traffic and public release remain gated.
 
@@ -17,9 +17,9 @@ flowchart LR
   GW --> PG[(PostgreSQL: policies, prices, reservations, ledger)]
   GW --> R[(Redis: RPM, leases, breakers)]
   GW --> A[Anthropic adapter]
-  GW --> G[Gemini adapter]
+  GW --> G[Groq adapter]
   A --> AN[Anthropic API]
-  G --> GM[Gemini API]
+  G --> GM[Groq Chat Completions API]
 ```
 
 ## Routing and execution
@@ -30,7 +30,7 @@ The gateway owns a bounded attempt schedule, backoff and deadline. Redis coordin
 
 The effective policy and blocked-topic snapshot are read together and pinned for the lifetime of a request. When an explicit active-policy pointer exists, drafting another policy does not activate it. A legacy team with a null pointer uses its latest policy, as do the policy list and team summary; the stored pointer is unchanged. Promotion updates the pointer and team topic settings in one transaction. The gateway rereads PostgreSQL per request, so an invalidation notification is an optimization rather than the sole source of correctness.
 
-Tool-call origins are stored per tenant with an expiry and pin follow-up history to the original provider and returned model. Unknown external tool histories disable fallback. Signed Anthropic thinking and Gemini reasoning state are rejected rather than invented or discarded. These restrictions and provider-specific state mean tool histories cannot generally be replayed to an arbitrary fallback provider.
+Tool-call origins are stored per tenant with an expiry and pin follow-up history to the original provider and returned model. Unknown external tool histories disable fallback. Signed Anthropic thinking state is rejected rather than invented or discarded. Groq tool calls use OpenAI-compatible IDs, incremental argument fragments and tool-result messages. These restrictions and provider-specific state mean tool histories cannot generally be replayed to an arbitrary fallback provider.
 
 ## Privacy, schemas and cache
 

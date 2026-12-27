@@ -2,7 +2,9 @@
 
 **Synthetic data only.** The demo must not be used with real customer data. The privacy scanner cannot guarantee detection of every sensitive value, and gateway budgets do not guarantee a cap on provider invoices.
 
-Local OpenAI-compatible chat gateway with Anthropic and Google Gemini. The gateway has persistent team and key registration, policy-driven routing, non-streaming and SSE completions, function-tool round trips, admission controls and per-attempt accounting. Milestone 2 was approved for its verified local scope, including an approved bounded real-provider routing and fallback smoke; public acceptance remains pending.
+OpenAI-compatible chat gateway with Anthropic and Groq as active demo providers. The gateway has persistent team and key registration, policy-driven routing, non-streaming and SSE completions, function-tool round trips, admission controls and per-attempt accounting. Gemini remains in historical diagnostics and test fixtures only; it is no longer active demo dispatch.
+
+The active Groq model is `openai/gpt-oss-20b`. Current Groq documentation lists chat, streaming and tool use, a 131,072-token context and 65,536 max completion, and Developer-plan list prices of $0.17/M input and $0.36/M output. Groq documents a 50% cached-input discount for this model. Groq’s published free-tier table gives 10 RPM, 100 RPD, 8K TPM and 200K TPD for this model; account-specific limits still need confirmation in the Groq console. No billing upgrade is required or authorized.
 
 The current implementation and service boundaries are described in [ARCHITECTURE.md](ARCHITECTURE.md). General real-provider traffic remains disabled pending privacy verification and owner review.
 

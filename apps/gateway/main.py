@@ -70,7 +70,7 @@ class RequestIdMiddleware:
                 provider = metadata.get(b'x-tomato-provider', b'').decode('ascii', 'ignore')
                 cache_kind = metadata.get(b'x-tomato-cache', b'').decode('ascii', 'ignore')
                 fallback = metadata.get(b'x-tomato-fallback-count', b'').decode('ascii', 'ignore')
-                outcome['provider'] = provider if provider in {'anthropic', 'gemini'} else None
+                outcome['provider'] = provider if provider in {'anthropic', 'gemini', 'groq'} else None
                 outcome['cache'] = cache_kind if cache_kind in {'miss', 'exact', 'semantic', 'bypass'} else None
                 outcome['fallback'] = int(fallback) if fallback in {'0', '1', '2'} else None
                 prompt_version = scope['state'].get('prompt_version')

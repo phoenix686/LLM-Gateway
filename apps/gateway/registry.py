@@ -2,14 +2,14 @@
 import os
 from dataclasses import dataclass, field
 
-from .providers import AnthropicProvider, GeminiProvider
+from .providers import AnthropicProvider, GroqProvider
 
-PROVIDER_NAMES = ('anthropic', 'gemini')
+PROVIDER_NAMES = ('anthropic', 'groq')
 DEFAULT_MODELS = {
     'anthropic': 'claude-haiku-5-5',
-    'gemini': 'gemini-2.5-flash-lite',
+    'groq': 'openai/gpt-oss-20b',
 }
-ADAPTERS = {'anthropic': AnthropicProvider, 'gemini': GeminiProvider}
+ADAPTERS = {'anthropic': AnthropicProvider, 'groq': GroqProvider}
 
 
 @dataclass(frozen=True)

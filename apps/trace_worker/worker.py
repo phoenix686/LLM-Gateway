@@ -55,7 +55,7 @@ def parse_event(raw):
             event['team_id'] = UUID(event['team_id'])
         if type(event['http_status']) is not int or not 100 <= event['http_status'] <= 599:
             raise ValueError()
-        if event['provider'] not in (None, 'anthropic', 'gemini'):
+        if event['provider'] not in (None, 'anthropic', 'gemini', 'groq'):
             raise ValueError()
         if event['cache_kind'] not in (None, 'miss', 'exact', 'semantic', 'bypass'):
             raise ValueError()

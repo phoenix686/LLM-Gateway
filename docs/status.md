@@ -11,6 +11,13 @@ This checkpoint supersedes the provider, guardrail and accounting statements bel
 - **Local retest:** the focused command including `test_gateway_transport.py::test_malformed_tool_schema_and_catalog_capability` returned **2 passed, 1 skipped** in 14.83s; the skipped gateway integration test requires local infrastructure. After the final protocol-ID assertion edit, the two relevant unit tests returned **2 passed** in 9.03s. No full suite was run.
 - **Remaining:** the second privacy fix has only targeted local/runtime helper checks, not a successful live tool stream. Live streaming/tool round trips/fallback for both providers, refund approval and trace/cost, current evaluation-worker processing, live mobile/accessibility checks, literal incognito checks, full-history public-repo review and public visibility are not verified in this checkpoint. Historical `UNKNOWN` reconciliation remains open. Do not change provider settings or reservations as part of follow-up.
 
+## Submission handoff addendum — 27 December 2026
+
+- Commit `9157020` is present on local `main` and `origin/main`; tracked changes are committed. Untracked attachment/release archives and `FINAL_EXECUTION_BRIEF.md` remain outside the commit.
+- Read-only GitHub Actions lookup for pushed commit `9157020` returned no workflow runs, and the combined commit-status endpoint returned no checks. Hosted CI is therefore unverified for this revision.
+- External HTTPS probes from the current environment failed with `HttpRequestException` for gateway health/catalog, control root and refund health. This does not establish that the VM is down; it means external/incognito reachability was not verified here. VM-internal gateway health/readiness/catalog returned 200 at deployment time.
+- No additional tests, provider calls, deployments, accounting mutations or repository-visibility changes were performed for this addendum.
+
 ## Follow-up verification — 27 December 2026
 
 This entry supersedes conflicting live-provider, evaluation-worker and refund-flow claims in older checkpoints below. Verification used synthetic content only.

@@ -8,5 +8,6 @@ __pycache__/
 .codex-deps/
 .venv-verify/
 
-/docs/
+/docs/*
+!/docs/status.md
 /AGENTS.md

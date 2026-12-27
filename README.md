@@ -85,7 +85,13 @@ Open **Refund Agent** from the dashboard or use the direct link. Sign in with a 
 
 ## MCP connection
 
-The endpoint exposes `get_top_spending_team_yesterday` through a revocable bearer token and a read-only database role. Team-scoped tokens cannot request another team's data; a separate global token is privileged and must stay private. The Overview card uses a private synthetic-team token. Reviewer self-service token issuance is not currently available.
+The endpoint exposes `get_top_spending_team_yesterday` through a revocable bearer token and a read-only database role. Team-scoped tokens cannot request another team's data; a separate global token is privileged and must stay private. The following owner-provided token is intended for public reviewer access to the synthetic demo team's spend aggregate only. Anyone can use it until it expires or is revoked; do not use it for other data.
+
+```text
+MCP endpoint: https://mcp.35.208.67.190.sslip.io/mcp
+Authorization: Bearer tmcp_vu4Xbf_mwO6mypGCanoHSqqhKaie62zVn-Sd9h7FIMg
+Tool: get_top_spending_team_yesterday
+```
 
 ## Local setup
 

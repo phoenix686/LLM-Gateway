@@ -4,7 +4,8 @@
 
 - **Live dashboard:** [Open the control plane](https://control.35.208.67.190.sslip.io/admin)
 - **Refund demo:** [Open the refund playground](https://refund.35.208.67.190.sslip.io/playground)
-- **Gateway base URL:** `https://gateway.35.208.67.190.sslip.io/v1` (OpenAI-compatible chat completions, including streaming and tool calls)
+- **Chat completions:** `POST https://gateway.35.208.67.190.sslip.io/v1/chat/completions` (OpenAI-compatible; supports streaming and tool calls)
+- **Gateway base URL for OpenAI SDKs:** `https://gateway.35.208.67.190.sslip.io/v1`
 - **Evaluator hooks:** [`GET /api/eval/providers`](https://gateway.35.208.67.190.sslip.io/api/eval/providers) and `POST https://gateway.35.208.67.190.sslip.io/api/eval/team`
 - **MCP:** `https://mcp.35.208.67.190.sslip.io/mcp` (read-only spend analytics; requires a scoped bearer token)
 

@@ -1,5 +1,16 @@
 # Implementation evidence tracker
 
+## Final focused checkpoint — 27 December 2026
+
+This checkpoint supersedes the provider, guardrail and accounting statements below. Only synthetic input was used. No provider credentials, provider response text or customer data were printed. No full test suite was rerun.
+
+- **Deployment:** revision `88bdc6f` and migration `0040` were deployed. PostgreSQL/Redis data and private env files were preserved. The gateway Compose overrides were changed from both demo flags `false` to `SYNTHETIC_DEMO_ENABLED=true` and `ENABLE_EVAL_HOOKS=true`, matching the previously approved synthetic demo and exact evaluator hook requirement. Health, readiness and `GET /api/eval/providers` returned HTTP 200; the provider response was `anthropic`, `groq`.
+- **Privacy diagnosis:** the first payload-free live reason was `tool_schema_rejected`. A synthetic schema check reproduced Presidio false positives on the identifier `order_id`; local tests now keep property/required names out of NLP free-text scanning while deterministic pattern checks still inspect schema structure. The next payload-free reason was `sensitive_identifier` during a streamed tool request. The code path validates opaque provider `call_`/`toolu_` IDs as protocol identifiers; a strict format allowlist now accepts these IDs while still rejecting secret-shaped suffixes. Both narrow fixes are deployed. The historical original privacy failure has no stored reason and cannot be retroactively attributed.
+- **Provider stop:** the focused streamed tool attempt returned HTTP 503. Provider usage was not returned. No further provider request was made after this result. Do not replay it. No raw request, tool arguments or provider response was inspected.
+- **Accounting:** the four previously held `UNKNOWN` rows were not modified. One additional `UNKNOWN` row was created by the focused check: 1,099 reserved tokens, ₹0.019616915 reserved, no actual tokens or charge reported. Leave it held for reconciliation. Ledger totals after this check are 27 `SETTLED`, 5 `UNKNOWN`; global budget limit ₹50, spent ₹0.094968956, reserved ₹0.073138463. Budget limits are not provider invoice caps.
+- **Local retest:** the focused command including `test_gateway_transport.py::test_malformed_tool_schema_and_catalog_capability` returned **2 passed, 1 skipped** in 14.83s; the skipped gateway integration test requires local infrastructure. After the final protocol-ID assertion edit, the two relevant unit tests returned **2 passed** in 9.03s. No full suite was run.
+- **Remaining:** the second privacy fix has only targeted local/runtime helper checks, not a successful live tool stream. Live streaming/tool round trips/fallback for both providers, refund approval and trace/cost, current evaluation-worker processing, live mobile/accessibility checks, literal incognito checks, full-history public-repo review and public visibility are not verified in this checkpoint. Historical `UNKNOWN` reconciliation remains open. Do not change provider settings or reservations as part of follow-up.
+
 ## Follow-up verification — 27 December 2026
 
 This entry supersedes conflicting live-provider, evaluation-worker and refund-flow claims in older checkpoints below. Verification used synthetic content only.

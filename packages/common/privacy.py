@@ -46,14 +46,18 @@ TOPIC_SYNONYMS = {
     "betting": ("gambling", "gamble", "betting", "wagering", "casino"),
 }
 _GENERATED_CALL_ID = re.compile(r'^call_[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$')
+_PROVIDER_TOOL_CALL_ID = re.compile(r'^(?:call|toolu)_[A-Za-z0-9_-]{1,128}$')
 
 
 def sensitive_identifier(value):
-    """Opaque gateway UUIDs are identifiers, not free-form phone or PAN text."""
+    """Opaque protocol IDs are not user text; reject secret-shaped ID suffixes."""
     if not isinstance(value, str):
         return True
     if _GENERATED_CALL_ID.fullmatch(value):
         return False
+    if _PROVIDER_TOOL_CALL_ID.fullmatch(value):
+        suffix=value.split('_', 1)[1]
+        return any(pattern.search(suffix) for entity,pattern in PATTERNS if entity in {'SECRET','EMAIL'})
     return any(pattern.search(value) for _,pattern in PATTERNS)
 
 
@@ -107,10 +111,13 @@ def schema_free_text(value, _depth=0):
     if isinstance(value, dict):
         for key, item in value.items():
             if key == "properties" and isinstance(item, dict):
-                for property_name, schema in item.items():
-                    yield property_name
+                # Property names are protocol identifiers, not natural-language
+                # content. Deterministic patterns still inspect them through
+                # structural_values(), while the NLP analyzer handles descriptions
+                # and user-facing schema values below.
+                for schema in item.values():
                     yield from schema_free_text(schema, _depth + 1)
-            elif key in {"title", "description", "enum", "const", "default", "examples", "required"}:
+            elif key in {"title", "description", "enum", "const", "default", "examples"}:
                 yield from string_values(item)
             else:
                 yield from schema_free_text(item, _depth + 1)

@@ -5,7 +5,7 @@ from pydantic import ValidationError
 from apps.gateway.request_models import Chat
 from apps.gateway.semantic_cache import eligible, scope_hash, vector_literal
 from apps.gateway.structured_output import valid_output
-from packages.common.privacy import PrivacyScanner, sensitive_identifier
+from packages.common.privacy import PrivacyScanner, schema_free_text, sensitive_identifier
 
 
 def chat(**options):
@@ -103,4 +103,37 @@ def test_stream_prefix_does_not_cut_through_overlapping_sensitive_spans():
 
 def test_opaque_generated_call_id_is_not_mistaken_for_phone_or_pan():
     assert not sensitive_identifier('call_abcdef1234564abc8def123456789012')
+    assert not sensitive_identifier('toolu_01A2B3C4D5E6F7G8H9')
+    assert not sensitive_identifier('call_groq_opaque-identifier_123')
+    assert sensitive_identifier('call_password=synthetic_placeholder')
     assert sensitive_identifier('sk-ant-synthetic_abcdefghijklmnopqrstuvwxyz')
+
+
+def test_schema_property_identifiers_are_not_nlp_scanned_as_free_text():
+    from types import SimpleNamespace
+
+    class Analyzer:
+        def analyze(self, *, text, **kwargs):
+            # Simulate a Presidio NER false positive for an identifier.
+            if text == 'order_id':
+                return [SimpleNamespace(start=0, end=len(text))]
+            return []
+
+    class Anonymizer:
+        def anonymize(self, *, text, **kwargs):
+            return SimpleNamespace(text='[REDACTED]')
+
+    tool = {'type':'function','function':{'name':'lookup_order',
+            'description':'Look up the synthetic order status.',
+            'parameters':{'type':'object','properties':{'order_id':{'type':'string'}},
+                          'required':['order_id'],'additionalProperties':False}}}
+    values = list(schema_free_text(tool))
+    assert 'order_id' not in values
+    assert 'Look up the synthetic order status.' in values
+
+    scanner = PrivacyScanner(Analyzer(), Anonymizer())
+    sanitized, found = scanner.request(
+        {'messages':[{'role':'user','content':'Use lookup_order for synthetic ORD-0001.'}],
+         'tools':[tool]}, topics=())
+    assert sanitized['tools'] == [tool]
+    assert found is False

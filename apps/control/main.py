@@ -24,7 +24,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from apps.control.auth import issue_session, session_digest, verify_password
-from apps.mcp_server.auth import issue_read_token
+from apps.mcp_server.auth import issue_read_token, token_digest
 from apps.control.body_limit import BodyLimit
 from apps.control.evaluations import EvaluationNotFound, create_dataset, create_run
 from packages.common.cpu_pool import BoundedCpuPool
@@ -347,6 +347,48 @@ def create_app(*, privacy_factory=PrivacyScanner.load, refund_health_transport=N
     async def me(actor=Depends(current_actor)):
         return {'id': str(actor['id']), 'role': actor['role'],
                 'team_id': str(actor['team_id']) if actor['team_id'] else None}
+
+    @app.get('/api/admin/mcp/spend-yesterday')
+    async def mcp_spend_yesterday(team_id: UUID, actor=Depends(current_actor)):
+        require_team(actor, team_id)
+        if str(team_id) != '3df488d4-f008-4830-af8b-ef2541a8ef2f':
+            raise HTTPException(404, 'MCP demo insight is available for the synthetic demo team only')
+        token = os.environ.get('MCP_DASHBOARD_DEMO_TOKEN', '')
+        if not token.startswith('tmcp_'):
+            raise HTTPException(503, 'MCP spend insight is not configured')
+        async with app.state.engine.connect() as conn:
+            scoped = (await conn.execute(text('''SELECT 1 FROM mcp_read_tokens
+                WHERE token_digest=:digest AND team_id=:team AND revoked_at IS NULL
+                AND (expires_at IS NULL OR expires_at>CURRENT_TIMESTAMP)'''),
+                {'digest': token_digest(token), 'team': team_id})).scalar_one_or_none()
+        if scoped is None:
+            raise HTTPException(503, 'MCP spend insight is not configured')
+        base_url = os.environ.get('MCP_INTERNAL_URL', 'http://mcp:8003/mcp')
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=2.0),
+                                         headers={'Authorization': f'Bearer {token}',
+                                                  'Accept': 'application/json, text/event-stream'}) as client:
+                init = await client.post(base_url, json={'jsonrpc': '2.0', 'id': 1,
+                    'method': 'initialize', 'params': {'protocolVersion': '2025-03-26',
+                    'capabilities': {}, 'clientInfo': {'name': 'tomato-control', 'version': '1'}}})
+                init.raise_for_status()
+                session_id = init.headers.get('mcp-session-id')
+                headers = {'MCP-Protocol-Version': '2025-03-26'}
+                if session_id:
+                    headers['Mcp-Session-Id'] = session_id
+                headers.update({'Accept': 'application/json, text/event-stream'})
+                response = await client.post(base_url, headers=headers, json={'jsonrpc': '2.0',
+                    'id': 2, 'method': 'tools/call', 'params': {'name': 'get_top_spending_team_yesterday', 'arguments': {}}})
+                response.raise_for_status()
+                payload = response.json()
+            content = payload.get('result', {}).get('content', [])
+            data = next((json.loads(item['text']) for item in content if item.get('type') == 'text'), None)
+            if not isinstance(data, dict) or data.get('scope') != 'authorized_team_only':
+                raise ValueError('MCP returned an unexpected scope')
+            return data
+        except Exception as exc:
+            logger.warning('MCP dashboard query unavailable (%s)', type(exc).__name__)
+            raise HTTPException(503, 'MCP spend insight is temporarily unavailable') from None
 
     def require_global_admin(actor):
         if actor['role'] != 'admin' or actor['team_id'] is not None:

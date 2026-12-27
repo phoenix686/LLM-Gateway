@@ -95,6 +95,8 @@ services:
     env_file: ./private/mcp.env
     environment:
       MCP_ALLOWED_HOSTS: "mcp:8003"
+      MCP_REDIS_URL: redis://redis:6379/0
+      MCP_MAX_RPM: "20"
     networks: [private]
     restart: unless-stopped
     depends_on:

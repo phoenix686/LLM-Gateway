@@ -62,6 +62,11 @@
       <section id="overview" class="overview-section">
         <div class="section-heading"><div><p class="eyebrow muted-eyebrow">THE BIG PICTURE</p><h2>Overview</h2></div><span id="time-label" class="time-pill"><span></span> Last 24 hours</span></div>
         <div id="metrics" class="metric-grid" aria-live="polite"></div>
+        <section class="analytics-card mcp-spend-card" aria-labelledby="mcp-spend-title">
+          <div class="analytics-heading"><div><h3 id="mcp-spend-title">MCP spend insight</h3><p>Top settled spend yesterday · Asia/Kolkata · synthetic demo team</p></div>
+            <button id="mcp-spend-refresh" class="button-secondary" type="button">Refresh</button></div>
+          <div id="mcp-spend-result" class="mcp-spend-result" role="status" aria-live="polite">Select the synthetic demo team to load this insight.</div>
+        </section>
         <div class="analytics-grid">
           <section class="analytics-card"><div class="analytics-heading"><div><h3>Requests over time</h3><p>Request volume in the selected window</p></div></div><div id="requests-chart" class="chart-body">Select a team.</div></section>
           <section class="analytics-card"><div class="analytics-heading"><div><h3>Error rate</h3><p>Share of observed requests</p></div></div><div id="errors-chart" class="chart-body">Select a team.</div></section>
@@ -74,7 +79,7 @@
         <details class="disclosure"><summary>View all metrics</summary><div id="metrics-raw"></div></details>
       </section>
       <div id="configuration" class="content-grid" hidden>
-        <nav class="config-nav" aria-label="Configuration sections"><a href="#teams-section">Team</a><a href="#keys-section">API keys</a><a href="#policies-section">Policies</a><a href="#catalog-section">Models</a></nav>
+          <nav class="config-nav" aria-label="Configuration sections"><a href="#teams-section">Team</a><a href="#keys-section">API keys</a><a href="#policies-section">Policies</a><a href="#catalog-section">Models</a><a id="mcp-tokens-nav" href="#mcp-tokens-section" hidden>MCP access</a></nav>
         <section id="teams-section" class="panel panel-wide">
           <div class="panel-heading"><div><p class="eyebrow muted-eyebrow">CONFIGURATION</p><h2>Teams &amp; policies</h2><p>Limits and routing for your selected team.</p></div><div id="team-status" class="team-status" role="status"></div></div>
           <div id="team-details"></div><details class="disclosure team-disclosure"><summary>View team details</summary><div id="team-raw"></div></details>
@@ -103,6 +108,13 @@
           <div class="panel-heading"><div><p class="eyebrow muted-eyebrow">ACCESS</p><h2>API keys</h2><p>Credentials scoped to the selected team.</p></div><span class="panel-icon" aria-hidden="true"><svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><circle cx="14" cy="14" r="7"/><path d="M19 19l14 14m-5-5 3-3m-7-1 3-3"/></svg></span></div>
           <form id="key-form" class="inline-action" hidden><label>Purpose <select id="key-purpose"><option value="interactive">Interactive</option><option value="evaluation">Evaluation</option><option value="shadow">Shadow</option></select></label><label>Key RPM limit (optional)<input id="key-rpm" type="number" min="0" max="100000" step="1" placeholder="Team default"></label><button id="key-submit" type="submit" class="button-primary">Create key</button></form>
           <p id="key-status" class="inline-status" role="status" aria-live="polite"></p><div id="key-result" role="status" aria-live="polite"></div><div id="keys"></div>
+        </section>
+        <section id="mcp-tokens-section" class="panel panel-wide" hidden>
+          <div class="panel-heading"><div><p class="eyebrow muted-eyebrow">READ-ONLY ANALYTICS</p><h2>MCP demo access</h2><p>Create or revoke scoped spend-analytics tokens. Secrets are shown once.</p></div></div>
+          <button id="mcp-token-create" class="button-primary" type="button">Create synthetic demo token</button>
+          <p id="mcp-token-status" class="inline-status" role="status" aria-live="polite"></p>
+          <div id="mcp-token-secret" role="status" aria-live="polite"></div>
+          <div id="mcp-token-list"></div>
         </section>
         <section id="policies-section" class="panel panel-wide">
           <div class="panel-heading"><div><p class="eyebrow muted-eyebrow">ROUTING</p><h2>Policies</h2><p>Versioned routing and model access for this team.</p></div><span class="panel-icon" aria-hidden="true"><svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M8 11h24M8 20h24M8 29h24"/><circle cx="16" cy="11" r="3" fill="#eef5ee"/><circle cx="25" cy="20" r="3" fill="#eef5ee"/><circle cx="14" cy="29" r="3" fill="#eef5ee"/></svg></span></div>

@@ -35,7 +35,7 @@ function setupSectionNavigation() {
   if (!links.length) return { sync() {}, activate() {} };
   const ids = links.map(link => link.getAttribute('href').slice(1));
   const sections = ids.map(id => el(id));
-  const aliases = { 'teams-section': 'configuration', 'keys-section': 'configuration', 'policies-section': 'configuration', 'catalog-section': 'configuration' };
+  const aliases = { 'teams-section': 'configuration', 'keys-section': 'configuration', 'policies-section': 'configuration', 'catalog-section': 'configuration', 'mcp-tokens-section': 'configuration' };
   function show(id, focus) {
     const index = Math.max(0, ids.indexOf(aliases[id] || id));
     links.forEach((link, i) => {
@@ -1040,6 +1040,8 @@ async function refresh() {
   const current = ++generation;
   clearSessionView();
   const team = el('team').value;
+  const mcpResult = el('mcp-spend-result');
+  if (mcpResult) mcpResult.textContent = team ? 'Loading synthetic spend insight…' : 'Select the synthetic demo team to load this insight.';
   const previous = loadedTeam === team ? { prompt: selectedPrompt, version: selectedVersion, run: selectedRun, trace: selectedTrace } : {};
   loadedTeam = team;
   selectedPrompt = null;
@@ -1062,6 +1064,9 @@ async function refresh() {
   for (const id of ['team-edit', 'policy-create', 'prompt-create', 'dataset-create', 'run-create', 'usage-review']) el(id).hidden = !team || role !== 'admin';
   el('usage-review-data').replaceChildren();
   el('team-create').hidden = role !== 'admin' || !globalAdmin;
+  el('mcp-tokens-nav').hidden = role !== 'admin' || !globalAdmin;
+  el('mcp-tokens-section').hidden = role !== 'admin' || !globalAdmin;
+  if (role === 'admin' && globalAdmin) loadMcpTokens();
   el('model-price').hidden = role !== 'admin' || !globalAdmin;
   el('trace-health-panel').hidden = role !== 'admin' || !globalAdmin;
   el('trace-health').replaceChildren();
@@ -1111,6 +1116,8 @@ async function refresh() {
     ['team-details', teamPath, showTeam],
     ['provider-health', '/api/admin/health/providers', showProviderHealth],
   ];
+  if (team === '3df488d4-f008-4830-af8b-ef2541a8ef2f') tasks.push(['mcp-spend-result', '/api/admin/mcp/spend-yesterday?team_id=' + encodeURIComponent(team), showMcpSpend]);
+  else if (mcpResult) mcpResult.textContent = 'Choose the synthetic demo team to view this MCP result.';
   if (role === 'admin' && globalAdmin) tasks.push(['trace-health', '/api/admin/health/traces', showTraceHealth]);
   const lists = [
     ['keys', teamPath + '/keys', [['ID', 'id'], ['Purpose', 'purpose'], ['RPM', 'rpm_limit'], ['Revoked', 'revoked_at']]],
@@ -1165,6 +1172,78 @@ async function refresh() {
     if (el('run-create').open) loadEvaluationChoices();
   }
 }
+
+async function loadMcpTokens() {
+  const box = el('mcp-token-list');
+  if (!box || role !== 'admin' || !globalAdmin) return;
+  box.textContent = 'Loading MCP tokens…';
+  try {
+    const result = await request('/api/admin/mcp/tokens');
+    box.replaceChildren();
+    const items = result.items || [];
+    if (!items.length) { box.textContent = 'No MCP tokens have been created.'; return; }
+    const table = document.createElement('table');
+    const head = document.createElement('tr');
+    for (const label of ['Label', 'Team', 'Expires', 'Status', 'Action']) {
+      const th = document.createElement('th'); th.textContent = label; head.append(th);
+    }
+    table.append(head);
+    for (const item of items) {
+      const row = document.createElement('tr');
+      for (const value of [item.label, item.team_name || 'Global', item.expires_at || 'No expiry', item.revoked_at ? 'Revoked' : 'Active']) {
+        const cell = document.createElement('td'); cell.textContent = value; row.append(cell);
+      }
+      const action = document.createElement('td');
+      if (!item.revoked_at) {
+        const button = document.createElement('button'); button.type = 'button'; button.className = 'button-secondary';
+        button.textContent = 'Revoke'; button.addEventListener('click', async () => {
+          if (!window.confirm('Revoke this MCP token? Existing clients will stop working immediately.')) return;
+          try { await request('/api/admin/mcp/tokens/' + encodeURIComponent(item.id) + '/revoke', {method:'POST'}); await loadMcpTokens(); }
+          catch (error) { el('mcp-token-status').textContent = 'Could not revoke token: ' + error.message; }
+        }); action.append(button);
+      } else action.textContent = '—';
+      row.append(action); table.append(row);
+    }
+    box.append(table);
+  } catch (error) { box.textContent = 'Unable to load MCP tokens.'; }
+}
+
+el('mcp-token-create')?.addEventListener('click', async () => {
+  if (role !== 'admin' || !globalAdmin) return;
+  if (!window.confirm('Create a 45-day read-only MCP token for the synthetic demo team? The token is shown once.')) return;
+  const status = el('mcp-token-status'); status.textContent = 'Creating token…';
+  try {
+    const result = await request('/api/admin/mcp/tokens', {method:'POST', body:JSON.stringify({
+      team_id:'3df488d4-f008-4830-af8b-ef2541a8ef2f', label:'public synthetic demo', expires_in_days:45
+    })});
+    const secret = el('mcp-token-secret'); secret.replaceChildren();
+    const note = document.createElement('p'); note.textContent = 'Copy this token now. It cannot be shown again.';
+    const code = document.createElement('code'); code.textContent = result.token;
+    secret.append(note, code); status.textContent = 'Scoped MCP token created.';
+    await loadMcpTokens();
+  } catch (error) { status.textContent = 'Could not create token: ' + error.message; }
+});
+
+function showMcpSpend(value) {
+  const target = el('mcp-spend-result');
+  if (!target) return;
+  const amount = value.settled_spend_inr;
+  target.textContent = 'Yesterday’s settled spend: ₹' + amount + '. ' +
+    (value.unsettled_usage?.attempt_count ?? 0) + ' unsettled reservations are listed separately and are not included.';
+}
+
+el('mcp-spend-refresh')?.addEventListener('click', async () => {
+  const target = el('mcp-spend-result');
+  if (!target) return;
+  target.textContent = 'Refreshing MCP spend insight…';
+  try {
+    const team = el('team').value;
+    const value = await request('/api/admin/mcp/spend-yesterday?team_id=' + encodeURIComponent(team));
+    showMcpSpend(value);
+  } catch (error) {
+    target.textContent = 'MCP spend insight is unavailable right now. Try Refresh again.';
+  }
+});
 
 function updateSelectedTeamLabel() {
   const select = el('team');

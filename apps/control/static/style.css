@@ -101,6 +101,8 @@ input::placeholder { color: #617569; opacity: 1; }
 .analytics-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 15px; margin-top: 15px; }
 .analytics-secondary { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); }
 .analytics-card { min-width: 0; padding: 21px; border: 1px solid #e6ebe3; border-radius: 14px; background: #fff; }
+.mcp-spend-card { margin-top: 15px; }
+.mcp-spend-result { color: #315d4d; font-size: 14px; font-weight: 600; }
 .analytics-heading h3 { margin: 0; color: #263e33; font-size: 15px; }
 .analytics-heading p { margin: 5px 0 0; color: #536b5c; font-size: 12px; }
 .chart-body { position: relative; min-height: 135px; margin-top: 18px; color: #526b5b; }

@@ -39,6 +39,19 @@ async def test_dashboard_assets_and_unauthenticated_api():
         assert (await client.get('/api/refund/status')).status_code == 401
 
 
+async def test_mcp_dashboard_insight_is_authenticated_and_demo_team_scoped(monkeypatch):
+    app = create_app()
+    route = next(route for route in app.routes if getattr(route, 'path', None) == '/api/admin/mcp/spend-yesterday')
+    app.dependency_overrides[route.dependant.dependencies[0].call] = lambda: {'id': uuid4(), 'role': 'admin', 'team_id': None}
+    monkeypatch.delenv('MCP_DASHBOARD_DEMO_TOKEN', raising=False)
+    monkeypatch.setenv('MCP_INTERNAL_URL', 'http://mcp:8003/mcp')
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://control') as client:
+        missing = await client.get('/api/admin/mcp/spend-yesterday', params={
+            'team_id': '3df488d4-f008-4830-af8b-ef2541a8ef2f'})
+        assert missing.status_code == 503
+    app.dependency_overrides.clear()
+
+
 async def test_refund_status_uses_public_link_and_private_health_probe(monkeypatch):
     requested = []
     def upstream(request):

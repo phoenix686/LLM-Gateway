@@ -38,7 +38,7 @@ async def top_spending_team_yesterday(conn, team_scope, *, now: datetime) -> dic
           FROM usage_attempts a
           LEFT JOIN ledger_per_attempt l ON l.attempt_id=a.id AND l.team_id=a.team_id
           WHERE a.created_at >= :start_utc AND a.created_at < :end_utc
-            AND (:scope_team IS NULL OR a.team_id=:scope_team)
+            AND (CAST(:scope_team AS uuid) IS NULL OR a.team_id=CAST(:scope_team AS uuid))
           GROUP BY a.team_id
         )
         SELECT t.id AS team_id, t.name AS team_name,
@@ -46,7 +46,7 @@ async def top_spending_team_yesterday(conn, team_scope, *, now: datetime) -> dic
                COALESCE(p.unsettled_count, 0) AS unsettled_count,
                COALESCE(p.unsettled_reserved_inr, 0) AS unsettled_reserved_inr
         FROM teams t LEFT JOIN per_team p ON p.team_id=t.id
-        WHERE (:scope_team IS NULL OR t.id=:scope_team)
+        WHERE (CAST(:scope_team AS uuid) IS NULL OR t.id=CAST(:scope_team AS uuid))
         ORDER BY COALESCE(p.settled_inr, 0) DESC, t.name ASC, t.id ASC
     """), {"start_utc": start_utc, "end_utc": end_utc, "scope_team": team_scope})).mappings().all()
 

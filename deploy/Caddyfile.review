@@ -1,4 +1,4 @@
-# Review template only: configure three DNS names to the approved host.
+# Review template only: configure DNS names to the approved host.
 # Do not enable public ingress before privacy and operational verification.
 {$TOMATO_GATEWAY_HOST} {
     reverse_proxy gateway:8000 {
@@ -10,4 +10,8 @@
 }
 {$TOMATO_REFUND_HOST} {
     reverse_proxy refund:8002
+}
+{$TOMATO_MCP_HOST} {
+    @mcp path /mcp
+    reverse_proxy @mcp mcp:8003
 }

@@ -645,3 +645,105 @@ This entry records the latest focused checks and supersedes earlier conflicting 
 - Added only the public refund origin and private Docker health URL to that file, preserving its existing contents and permissions, then recreated only `deploy-control-1` using `docker compose -f compose.review.yml up -d --no-deps --force-recreate control`. PostgreSQL, Redis, gateway, refund and workers were not recreated by this command. Compose warned that the separately running ingress container is an orphan relative to this compose file; it was left untouched.
 - Post-restart checks: both environment variables are set without printing their values; the control container's internal request to `http://refund:8002/healthz` returned 200; public control `/admin` and refund `/playground` each returned HTTP 200. The authenticated dashboard status response was not directly exercised in a signed-in browser after restart, so visual disappearance of the unavailable message remains unverified.
 - Refund traces and cost are present in PostgreSQL as documented above. The dashboard presents gateway traces and accounting under the selected team scope; it does not replace the refund playground's proposal/approval result. Dashboard-visible refund attribution still needs a signed-in reviewer check. No provider calls, payments, budget changes or reservation changes occurred.
+
+
+## Historical README verification and benchmark details
+
+## Milestone 1 verification
+
+- Windows local suite: 29 tests passed in 19.43s; after renaming request models, 29 passed in 36.00s.
+- Linux container suite: 29 tests passed in 21.41s after a fresh PostgreSQL migration.
+- Real native provider smoke: six approved generation calls each on Anthropic and Gemini.
+- Real gateway smoke: twelve approved generation calls through the official OpenAI SDK and a temporary localhost gateway. Both providers passed text and tool round trips, non-streaming and streaming.
+- No public deployment verified. The normal gateway rejects real chat until mandatory privacy controls are implemented.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for implementation boundaries and trade-offs, and [AI_USAGE_LOG.md](AI_USAGE_LOG.md) for the AI-assisted development record.
+
+## Milestone 2 local verification
+
+The gateway dispatch path uses versioned prices and exchange rates, team routing policies, bounded retries and fallback, Redis admission and PostgreSQL reservations. The test suite exercises these together against deterministic upstream servers. Windows: 96 passed with an isolated real-price test catalog and a synthetic rehearsal of the smoke harness. Linux: fresh migration to 0010 and 90 passed, 6 optional real-price catalog cases skipped. Separately, on 22 December 2026 the owner-approved loopback smoke sent six bounded synthetic-prompt generation calls to real Anthropic and Gemini, verifying explicit routing and forced fallback in both directions, including streams, and six settled ledger entries. Provider-reported usage gives an estimated $0.0000143 at the configured list prices; actual invoices were not checked.
+
+Catalog setup requires explicit dated price and INR exchange-rate snapshots; `python -m scripts.configure_catalog --help` describes the local operator workflow. Known cache-read and cache-write categories settle at their pinned rates; missing or unpriceable usage is retained for reconciliation rather than assumed free. Existing price versions are immutable: install a new price version to add cache rates. `python -m scripts.reconcile_finance --help` describes the local audited recovery workflow. Neither script makes provider calls. Further runs of `scripts.milestone2_real_smoke` require fresh authorization and its opt-in environment flag.
+
+## Milestone 3 development
+
+Install the pinned dependencies in `requirements.lock`; the local English Presidio language model is included in that lock. Run `python -m scripts.provision_embedding` to obtain the pinned public MiniLM model and verify its weights, then set `LOCAL_EMBEDDING_PATH` to that directory. Embedding inference runs locally on CPU. Cache policies default to disabled and currently recognize a narrow set of public refund-policy FAQ questions with explicit `temperature: 0`. Models that do not accept that setting are therefore not cache eligible. A missing embedding model safely bypasses the cache; a missing privacy scanner fails closed. The regular real-provider path remains gated pending privacy review. See [ARCHITECTURE.md](ARCHITECTURE.md) for streaming, validation and privacy limitations.
+
+For local operator use, `python -m scripts.configure_cache --team <team-uuid> --enabled true` previews a new policy version. Add `--apply` to create it; `--threshold` and `--ttl` configure similarity and expiry. `python -m scripts.cache_metrics` shows aggregate counters. These scripts use local infrastructure credentials supplied through the process environment; they are not public administration APIs.
+
+For example, after installing the pinned dependencies in the project virtual environment:
+
+```powershell
+.venv/Scripts/python -m scripts.provision_embedding
+$env:LOCAL_EMBEDDING_PATH = (Resolve-Path '.codex-deps/models/all-MiniLM-L6-v2').Path
+```
+
+The model directory is not bundled into the container image; mount it read-only and set `LOCAL_EMBEDDING_PATH` inside the container if cache use is required.
+
+The following benchmark was reported by the source clone; it was not rerun during this integration.
+
+## Synthetic 50-client stream benchmark
+
+On 25 December 2026, a Windows 11 host (Intel Core Ultra 7 165H, 22 logical CPUs, 31.43 GiB RAM, Python 3.11.14) ran the uncommitted code based on `db830ad`. The gateway and 50 loopback TCP clients shared one process; PostgreSQL and Redis ran in disposable local Docker containers. The provider was an in-process deterministic SSE stub, not a networked or real provider. Each response had four 10 ms-delayed chunks totaling 1,188 characters. Presidio and the local MiniLM embedding model were enabled. A dedicated team had RPM 5,000 and team/provider concurrency 64. After warm-up, each scenario ran three groups of 50 simultaneous clients. Forced fallback used the synthetic chaos hook and bypassed the cache.
+
+| Scenario | Run | Residual p50 / p95 (ms) | End-to-end p50 / p95 (ms) | First content p50 / p95 (ms) | Requests/s |
+|---|---:|---:|---:|---:|---:|
+| Cache miss | 1 | 9,813 / 12,281 | 9,979 / 12,482 | 4,918 / 11,656 | 3.95 |
+| Cache miss | 2 | 9,703 / 13,798 | 10,146 / 14,446 | 5,211 / 12,115 | 3.41 |
+| Cache miss | 3 | 9,578 / 13,703 | 9,823 / 14,113 | 5,113 / 11,589 | 3.49 |
+| Exact hit | 1 | 4,937 / 6,969 | 5,276 / 7,313 | 5,271 / 7,307 | 6.68 |
+| Exact hit | 2 | 4,765 / 6,563 | 5,426 / 7,383 | 5,423 / 7,380 | 6.55 |
+| Exact hit | 3 | 5,031 / 6,656 | 5,454 / 7,495 | 5,450 / 7,488 | 6.50 |
+| Forced fallback | 1 | 6,750 / 7,625 | 7,168 / 8,425 | 4,782 / 6,687 | 5.79 |
+| Forced fallback | 2 | 6,468 / 7,719 | 7,251 / 8,738 | 4,878 / 6,885 | 5.59 |
+| Forced fallback | 3 | 7,015 / 8,188 | 7,397 / 8,762 | 5,244 / 7,152 | 5.59 |
+
+This repeat completed 450/450 streams with the expected output size and 450 matching traces. The process averaged 1.27–1.41 CPU cores per run; sampled peak working set was 662–674 MiB, including the load generator and models but excluding database and Redis resources. Peak CPU and peak database/Redis resource use were not measured. These are local observations, not deployment capacity. An earlier nine-run measurement had one unexplained client `ReadError` in the third fallback run (449/450 streams completed); the repeat did not reproduce it. Both sets of per-request client and trace/stage records are retained in `benchmarks/`.
+
+Residual is request elapsed time minus instrumented upstream waits, calculated per request. It includes local scheduling, network/backpressure and contention from the colocated load generator, and is not an independently validated gateway-only critical-path measurement. Its p95 is far above the 50 ms target; the target cannot be declared met or definitively assessed from this proxy. In the repeat, miss-path `stream_prefetch` stage p95 was 8,641–8,672 ms and `privacy_input` p95 was 1,547–2,110 ms; these stages can overlap waits and are not isolated CPU timings. Further profiling and independent gateway critical-path measurement are needed. Real-provider load testing requires separate approval.
+
+The benchmark was subsequently repeated with a **separate client process** on the same host, eliminating shared event-loop contention. The gateway still used an in-process delayed provider stub and the same privacy/cache configuration:
+
+| Scenario | Run | Residual p50 / p95 (ms) | End-to-end p50 / p95 (ms) | First content p50 / p95 (ms) | Requests/s |
+|---|---:|---:|---:|---:|---:|
+| Cache miss | 1 | 9,563 / 11,734 | 9,593 / 11,806 | 4,341 / 11,357 | 4.18 |
+| Cache miss | 2 | 9,047 / 10,892 | 9,100 / 10,952 | 3,701 / 10,536 | 4.47 |
+| Cache miss | 3 | 8,641 / 10,406 | 8,665 / 10,440 | 3,991 / 10,044 | 4.69 |
+| Exact hit | 1 | 3,828 / 5,109 | 3,864 / 5,156 | 3,863 / 5,154 | 9.22 |
+| Exact hit | 2 | 3,969 / 5,469 | 3,995 / 5,504 | 3,994 / 5,503 | 8.85 |
+| Exact hit | 3 | 4,156 / 5,953 | 4,185 / 5,987 | 4,184 / 5,985 | 8.09 |
+| Forced fallback | 1 | 4,688 / 6,515 | 4,735 / 6,557 | 3,058 / 5,957 | 7.45 |
+| Forced fallback | 2 | 3,922 / 5,532 | 3,946 / 5,603 | 2,436 / 5,091 | 8.68 |
+| Forced fallback | 3 | 4,110 / 5,891 | 4,152 / 5,941 | 2,797 / 5,299 | 8.17 |
+
+All 450 streams completed with exact expected content and matching traces. Gateway CPU averaged 1.26–1.39 cores per run; sampled peak was 2.0 cores and 686 MiB. Client CPU averaged 0.02–0.05 cores per run; client peak CPU was not reliably captured. Sampled PostgreSQL and Redis peaks were 65.63 MiB / 3.94% CPU and 8.40 MiB / 3.48% CPU respectively; infrequent sampling can miss peaks. Miss-path `privacy_input` p95 was 1,906–2,140 ms and `stream_prefetch` p95 was 7,547–8,718 ms. These stage timings include waits and overlap; they do not prove a specific CPU bottleneck. Residual still includes gateway-side scheduling and downstream backpressure, while ingress before the middleware is excluded, so exact gateway-only acceptance remains unverified. A first separated-process measurement also recorded 450 complete streams, but its wrapper did not capture the exit status; both sets and sampled resources are retained in `benchmarks/`.
+
+An experimental repeat used one privacy worker instead of the normal two, without disabling scanning. All 450 streams had the expected content; residual p95 was 8,297–8,515 ms for misses, 3,422–3,704 ms for hits and 4,079–4,781 ms for fallback. This was faster on this host and synthetic workload, but the residual remained far above the 50 ms target. It does not establish a safe general-purpose worker setting; the production default remains unchanged. The per-request evidence is `benchmarks/streaming-privacy-one-worker.json.gz`.
+
+To reproduce the separated-client run on Windows, use **new disposable loopback-only** PostgreSQL and Redis instances, install the locked dependencies and provision the local embedding model. This script creates a test team and deletes that team's cache entries; never point it at a shared or production database. After setting the disposable connection URLs:
+
+```powershell
+$env:DATABASE_URL = 'postgresql+asyncpg://postgres:<disposable-password>@127.0.0.1:<port>/<disposable-db>'
+$env:REDIS_URL = 'redis://127.0.0.1:<port>/0'
+$env:LOCAL_EMBEDDING_PATH = (Resolve-Path '.codex-deps\models\all-MiniLM-L6-v2').Path
+$env:HF_HUB_OFFLINE = '1'
+$env:SYNTHETIC_BENCHMARK_CONFIRM = 'disposable-only'
+$env:SYNTHETIC_BENCHMARK_OUTPUT = '<output-json-path>'
+.venv-verify\Scripts\python.exe -m alembic upgrade head
+.venv-verify\Scripts\python.exe -m scripts.configure_catalog --fx-inr-per-usd 92.3532 --fx-source 'RBI FBIL 21 December 2026 13:00 IST https://www.rbi.org.in/' --fx-version 1 --price-version 2 --effective-at '2026-12-21T07:30:00+00:00' --apply
+.venv-verify\Scripts\python.exe -m scripts.benchmark_streaming
+```
+
+For the one-worker comparison only, set `SYNTHETIC_BENCHMARK_PRIVACY_WORKERS=1` before the benchmark command. This affects the synthetic benchmark application only, not the normal gateway.
+
+Real-provider refund testing requires a separately reviewed runner, privacy review, explicit call and token limits, current pricing, and owner approval. Gemini investigation remains paused. The [deployment review](DEPLOYMENT_REVIEW.md) does not authorize paid calls or deployment.
+
+The dashboard exposes sanitized trace metadata and provides safe error feedback for invalid server responses. The synthetic refund playground displays readable selected order and reason labels. Local UI tests cover these behaviors; full accessibility and live deployment verification remain open.
+
+
+
+## Reviewer guide and MCP follow-up (27 Dec 2026)
+
+- README reorganized around live URLs, evaluator access, feature status and dashboard workflows. Thirty cases describes our planned dataset size, not a requirement of the brief. Detailed historic README verification and benchmark records are retained above.
+- Deployed MCP SQL query was updated to cast scoped team parameters to PostgreSQL UUID; a synthetic-team-scoped internal request returned HTTP 200 and ₹0 settled for 26 Dec, with no unsettled attempts for that day. Public HTTPS without credentials and with an invalid bearer returned 401. The actual dashboard card after this fix and public authenticated SDK initialization, listing and tool call remain unverified. Public demo token distribution is not complete.
+- Five historical unknown reservations remain held; no provider requests or accounting mutations were made during this check.

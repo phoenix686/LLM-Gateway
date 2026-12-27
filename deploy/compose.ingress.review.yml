@@ -18,6 +18,7 @@ services:
       TOMATO_GATEWAY_HOST: ${TOMATO_GATEWAY_HOST:?Set gateway DNS name}
       TOMATO_CONTROL_HOST: ${TOMATO_CONTROL_HOST:?Set control DNS name}
       TOMATO_REFUND_HOST: ${TOMATO_REFUND_HOST:?Set refund DNS name}
+      TOMATO_MCP_HOST: ${TOMATO_MCP_HOST:?Set MCP DNS name}
     volumes:
       - ./Caddyfile.review:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
@@ -27,6 +28,11 @@ services:
       - "443:443"
     networks: [private, egress]
     restart: unless-stopped
+  mcp:
+    environment:
+      MCP_ALLOWED_HOSTS: "mcp:8003,${TOMATO_MCP_HOST:?Set MCP DNS name}"
+      MCP_REDIS_URL: redis://redis:6379/0
+      MCP_MAX_RPM: "20"
 volumes:
   caddy_data: {}
   caddy_config: {}

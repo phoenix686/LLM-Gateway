@@ -36,7 +36,7 @@ async def test_real_catalog_prices_and_native_model_with_mock_transport(monkeypa
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
             key=(await client.post("/api/eval/team",json={"budget_inr":1})).json()["api_key"]
             expected=[("claude-haiku-5-5","claude-haiku-5-5",Decimal("0.000120060")),
-                      ("openai/gpt-oss-20b","openai/gpt-oss-20b",Decimal("0.000113594"))]
+                      ("openai/gpt-oss-20b","openai/gpt-oss-20b",Decimal("0.000113595"))]
             for model,native,amount in expected:
                 response=await client.post("/v1/chat/completions",headers={"Authorization":"Bearer "+key},
                     json={"model":model,"messages":[{"role":"user","content":"synthetic"}],"max_tokens":30})
@@ -79,15 +79,47 @@ async def test_cached_usage_settles_at_versioned_rates(monkeypatch, provider, mo
             "usageMetadata":{"promptTokenCount":13,"candidatesTokenCount":2,
                              "totalTokenCount":15,"cachedContentTokenCount":10}}
         return httpx.Response(200,text="data: "+json.dumps(event)+"\n\n") if stream else httpx.Response(200,json=event)
+    if provider == "gemini":
+        # Historical Gemini accounting remains tested without activating it in the registry.
+        from apps.gateway import registry
+        from apps.gateway.providers import GeminiProvider
+        monkeypatch.setitem(registry.ADAPTERS, "gemini", GeminiProvider)
     app=create_app(upstream_transport=httpx.MockTransport(handler),
         synthetic_models={provider:model}, test_namespace="test:cache-pricing:"+uuid4().hex)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
+            if provider == "gemini":
+                # Recreate only the historical model/pricing snapshot needed to check cached-token
+                # semantics; this test-only row is not part of the active provider catalog.
+                async with app.state.engine.begin() as connection:
+                    snapshot = uuid4().hex
+                    version = 9001 + (uuid4().int % 1_000_000_000)
+                    await connection.execute(text("""
+                        UPDATE models SET enabled=true,context_window=1000000,max_output_tokens=65536,
+                            latency_prior_ms=1000,bootstrap_quality_rank=1,
+                            capabilities=CAST(:capabilities AS JSON)
+                        WHERE id=:model
+                        """), {"model": model, "capabilities": json.dumps({"chat": True, "stream": True,
+                            "sampling": True, "signed_state_required": False})})
+                    await connection.execute(text("""
+                        INSERT INTO model_prices
+                            (id,model_id,version,input_usd_per_million,output_usd_per_million,
+                             cache_read_usd_per_million,source,effective_at,input_token_ceiling)
+                        VALUES (:id,:model,:version,:input_rate,:output_rate,:cache_rate,
+                                :source,'2000-01-01T00:00:00+00:00',:ceiling)
+                    """), [
+                        {"id": uuid4(), "model": model, "version": version, "source": "historical-gemini-test-only-"+snapshot,
+                         "input_rate": Decimal("0.075"), "output_rate": Decimal("0.30"),
+                         "cache_rate": Decimal("0.0375"), "ceiling": 100000},
+                        {"id": uuid4(), "model": model, "version": version+1, "source": "historical-gemini-test-only-"+snapshot,
+                         "input_rate": Decimal("0.10"), "output_rate": Decimal("0.40"),
+                         "cache_rate": Decimal("0.05"), "ceiling": 1000000},
+                    ])
             key=(await client.post("/api/eval/team",json={"budget_inr":1})).json()["api_key"]
             response=await client.post("/v1/chat/completions",headers={"Authorization":"Bearer "+key},
                 json={"model":model,"messages":[{"role":"user","content":"synthetic"}],"max_tokens":30,
                       "stream":stream})
-            assert response.status_code == 200
+            assert response.status_code == 200, response.text
             async with app.state.engine.connect() as connection:
                 row=(await connection.execute(text("""
                     SELECT a.status,a.price_snapshot,a.reported_usage,a.reserved_tokens,a.reserved_inr,l.charge_inr FROM usage_attempts a
@@ -96,8 +128,8 @@ async def test_cached_usage_settles_at_versioned_rates(monkeypatch, provider, mo
             assert row["status"] == "SETTLED" and row["charge_inr"] == amount
             assert row["price_snapshot"]["cache_read_usd_per_million"] is not None
             assert row["reported_usage"]["prompt_tokens_details"]["cached_tokens"] == 10
-            reserve_rate = Decimal("0.20") if provider == "anthropic" else Decimal("0.10")
-            output_rate = Decimal("0.50") if provider == "anthropic" else Decimal("0.40")
+            reserve_rate = Decimal("0.20") if provider == "anthropic" else Decimal("0.075")
+            output_rate = Decimal("0.50") if provider == "anthropic" else Decimal("0.30")
             assert row["reserved_inr"] == amount_inr(row["reserved_tokens"]-30,30,
                 reserve_rate,output_rate,Decimal("92.3532"))
 

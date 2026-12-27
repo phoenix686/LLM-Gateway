@@ -710,7 +710,7 @@ async def test_fallback_tool_origin_pins_followup_and_is_tenant_scoped(monkeypat
             # An unrelated tenant's unrecorded history follows that tenant's own policy.
             return httpx.Response(200,json=anthropic_reply())
         has_tool_result=any(message.get("role")=="tool" for message in payload["messages"])
-        if stream:
+        if payload.get("stream"):
             if has_tool_result:
                 events=[
                     {"id":"chatcmpl-followup","model":"resolved-groq-v2","choices":[
@@ -765,7 +765,13 @@ async def test_fallback_tool_origin_pins_followup_and_is_tenant_scoped(monkeypat
                      {"role":"tool","tool_call_id":call["id"],"content":"synthetic result"}]
             follow={"model":"auto","messages":history,"max_tokens":30}
             response=await client.post("/v1/chat/completions",headers={"Authorization":"Bearer "+owner},json=follow)
-            assert response.status_code==200 and response.headers["X-Tomato-Provider"]=="groq"
+            await app.state.trace_publisher.queue.join()
+            rows=await app.state.redis.xrange(app.state.trace_publisher.stream)
+            reason=next((json.loads(fields[b'event']) for _,fields in reversed(rows)
+                         if json.loads(fields[b'event']).get('request_id')==response.headers.get('x-request-id')),None)
+            assert response.status_code==200 and response.headers["X-Tomato-Provider"]=="groq", (
+                response.text, reason and reason.get('guardrail'),
+                reason and reason.get('guardrail_reason'), reason and reason.get('spans'))
             assert calls[-1][0]=="api.groq.com" and calls[-1][1]=="/openai/v1/chat/completions"
             response=await client.post("/v1/chat/completions",headers={"Authorization":"Bearer "+other},json=follow)
             assert response.status_code==200 and response.headers["X-Tomato-Provider"]=="anthropic"

@@ -15,6 +15,17 @@ from functools import lru_cache
 class PrivacyUnavailable(Exception):
     """The required privacy analyzer could not safely inspect a request."""
 
+    CODES = frozenset({
+        'analysis_failed', 'analysis_timeout', 'analyzer_unavailable', 'model_unavailable',
+        'structured_depth', 'sensitive_numeric', 'sensitive_identifier', 'sensitive_structure',
+        'invalid_tool_arguments', 'invalid_stream_content', 'response_limit', 'tool_argument_limit',
+        'tool_schema_rejected', 'response_schema_rejected',
+    })
+
+    def __init__(self, message='Privacy analysis unavailable', *, reason_code='analysis_failed'):
+        super().__init__(message)
+        self.reason_code = reason_code if reason_code in self.CODES else 'analysis_failed'
+
 
 class TopicBlocked(Exception):
     pass
@@ -65,7 +76,7 @@ def enforce_topics(texts, topics):
 
 def string_values(value, _depth=0):
     if _depth > 32:
-        raise PrivacyUnavailable("Structured value is too deeply nested")
+        raise PrivacyUnavailable("Structured value is too deeply nested", reason_code='structured_depth')
     if isinstance(value, str):
         yield value
     elif isinstance(value, list):
@@ -78,7 +89,7 @@ def string_values(value, _depth=0):
 
 def structural_values(value, _depth=0):
     if _depth > 32:
-        raise PrivacyUnavailable("Structured value is too deeply nested")
+        raise PrivacyUnavailable("Structured value is too deeply nested", reason_code='structured_depth')
     if isinstance(value, dict):
         for key, item in value.items():
             yield str(key)
@@ -92,7 +103,7 @@ def structural_values(value, _depth=0):
 
 def schema_free_text(value, _depth=0):
     if _depth > 32:
-        raise PrivacyUnavailable("Schema is too deeply nested")
+        raise PrivacyUnavailable("Schema is too deeply nested", reason_code='structured_depth')
     if isinstance(value, dict):
         for key, item in value.items():
             if key == "properties" and isinstance(item, dict):
@@ -130,7 +141,7 @@ class PrivacyScanner:
         # Surface a fixed gateway error instead of emitting analyzer logs.
         logging.getLogger("presidio-analyzer").setLevel(logging.CRITICAL + 1)
         if not spacy.util.is_package(model) and not Path(model).is_dir():
-            raise PrivacyUnavailable("Local language model unavailable")
+            raise PrivacyUnavailable("Local language model unavailable", reason_code='model_unavailable')
         provider = NlpEngineProvider(nlp_configuration={
             "nlp_engine_name": "spacy", "models": [{"lang_code": "en", "model_name": model}]})
         analyzer = AnalyzerEngine(nlp_engine=provider.create_engine(), supported_languages=["en"],
@@ -158,7 +169,7 @@ class PrivacyScanner:
             result = self.anonymizer.anonymize(text=value, analyzer_results=matches)
             return Sanitized(result.text, True)
         except Exception:
-            raise PrivacyUnavailable("Privacy analysis unavailable") from None
+            raise PrivacyUnavailable("Privacy analysis unavailable", reason_code='analysis_failed') from None
 
     def output(self, value, topics=()):
         enforce_topics([value], topics)
@@ -185,12 +196,12 @@ class PrivacyScanner:
                 prefix = self.anonymizer.anonymize(text=prefix, analyzer_results=prefix_matches).text
             return prefix, value[cut:]
         except Exception:
-            raise PrivacyUnavailable("Privacy analysis unavailable") from None
+            raise PrivacyUnavailable("Privacy analysis unavailable", reason_code='analysis_failed') from None
 
     def structured(self, value, _depth=0):
         """Sanitize JSON values without changing object keys or JSON types."""
         if _depth > 32:
-            raise PrivacyUnavailable("Structured value is too deeply nested")
+            raise PrivacyUnavailable("Structured value is too deeply nested", reason_code='structured_depth')
         if isinstance(value, str):
             result = self.scan(value)
             return result.value, result.found
@@ -200,11 +211,11 @@ class PrivacyScanner:
         if isinstance(value, dict):
             for key in value:
                 if isinstance(key, str) and any(pattern.search(key) for _,pattern in PATTERNS):
-                    raise PrivacyUnavailable("Sensitive structural key")
+                    raise PrivacyUnavailable("Sensitive structural key", reason_code='sensitive_structure')
             items = {key: self.structured(item, _depth + 1) for key, item in value.items()}
             return {key: item[0] for key, item in items.items()}, any(item[1] for item in items.values())
         if type(value) in (int, float) and self.scan(str(value)).found:
-            raise PrivacyUnavailable("Sensitive numeric value")
+            raise PrivacyUnavailable("Sensitive numeric value", reason_code='sensitive_numeric')
         return value, False
 
     def request(self, body, topics):
@@ -217,7 +228,7 @@ class PrivacyScanner:
         for original in body["messages"]:
             message = dict(original)
             if message.get("tool_call_id") and sensitive_identifier(message["tool_call_id"]):
-                raise PrivacyUnavailable("Sensitive tool identifier")
+                raise PrivacyUnavailable("Sensitive tool identifier", reason_code='sensitive_identifier')
             if message.get("content") is not None:
                 texts.append(message["content"])
                 content = self.scan(message["content"])
@@ -229,11 +240,11 @@ class PrivacyScanner:
                     call = dict(original_call)
                     function = dict(call["function"])
                     if any(sensitive_identifier(value) for value in (call["id"],function["name"])):
-                        raise PrivacyUnavailable("Sensitive tool identifier")
+                        raise PrivacyUnavailable("Sensitive tool identifier", reason_code='sensitive_identifier')
                     try:
                         arguments = json.loads(function["arguments"], parse_constant=reject_nonfinite)
                     except (TypeError, ValueError, RecursionError):
-                        raise PrivacyUnavailable("Invalid tool arguments") from None
+                        raise PrivacyUnavailable("Invalid tool arguments", reason_code='invalid_tool_arguments') from None
                     texts.extend(string_values(arguments))
                     sanitized, changed = self.structured(arguments)
                     safe_texts.extend(string_values(sanitized))
@@ -247,22 +258,22 @@ class PrivacyScanner:
         for tool in body.get("tools") or []:
             for value in structural_values(tool):
                 if any(pattern.search(value) for _,pattern in PATTERNS):
-                    raise PrivacyUnavailable("Tool definition requires review")
+                    raise PrivacyUnavailable("Tool definition requires review", reason_code='tool_schema_rejected')
             for value in schema_free_text(tool):
                 texts.append(value)
                 safe_texts.append(value)
                 if self.scan(value).found:
-                    raise PrivacyUnavailable("Tool definition requires review")
+                    raise PrivacyUnavailable("Tool definition requires review", reason_code='tool_schema_rejected')
         response_format = body.get("response_format")
         if response_format:
             for value in structural_values(response_format):
                 if any(pattern.search(value) for _,pattern in PATTERNS):
-                    raise PrivacyUnavailable("Response schema requires review")
+                    raise PrivacyUnavailable("Response schema requires review", reason_code='response_schema_rejected')
             for value in schema_free_text(response_format):
                 texts.append(value)
                 safe_texts.append(value)
                 if self.scan(value).found:
-                    raise PrivacyUnavailable("Response schema requires review")
+                    raise PrivacyUnavailable("Response schema requires review", reason_code='response_schema_rejected')
         enforce_topics(texts, topics)
         enforce_topics(safe_texts, topics)
         return result, found
@@ -275,7 +286,7 @@ class PrivacyScanner:
             message = dict(choice["message"])
             if message.get("content") is not None:
                 if len(message["content"].encode('utf-8')) > 262144:
-                    raise PrivacyUnavailable("Response too large")
+                    raise PrivacyUnavailable("Response too large", reason_code='response_limit')
                 enforce_topics([message["content"]], topics)
                 message["content"] = self.scan(message["content"]).value
                 enforce_topics([message["content"]], topics)
@@ -285,13 +296,13 @@ class PrivacyScanner:
                     call = dict(original_call)
                     function = dict(call["function"])
                     if len(function["arguments"].encode('utf-8')) > 262144:
-                        raise PrivacyUnavailable("Tool arguments too large")
+                        raise PrivacyUnavailable("Tool arguments too large", reason_code='tool_argument_limit')
                     if any(sensitive_identifier(value) for value in (call["id"], function["name"])):
-                        raise PrivacyUnavailable("Sensitive tool identifier")
+                        raise PrivacyUnavailable("Sensitive tool identifier", reason_code='sensitive_identifier')
                     try:
                         arguments = json.loads(function["arguments"], parse_constant=reject_nonfinite)
                     except (TypeError, ValueError, RecursionError):
-                        raise PrivacyUnavailable("Invalid tool arguments") from None
+                        raise PrivacyUnavailable("Invalid tool arguments", reason_code='invalid_tool_arguments') from None
                     enforce_topics(list(string_values(arguments)), topics)
                     sanitized, _ = self.structured(arguments)
                     enforce_topics(list(string_values(sanitized)), topics)

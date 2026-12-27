@@ -791,7 +791,7 @@ def create_app(*, privacy_factory=PrivacyScanner.load, refund_health_transport=N
         async with app.state.engine.connect() as conn:
             rows = (await conn.execute(text('''SELECT request_id,http_status,provider,cache_kind,
                 fallback_count,latency_ms,ttft_ms,upstream_http_wait_ms,residual_elapsed_ms,
-                outcome,requested_model,prompt_version,privacy_detected,guardrail,cache_eligible,
+                outcome,requested_model,prompt_version,privacy_detected,guardrail,guardrail_reason,cache_eligible,
                 session_ref,started_at,finished_at FROM request_traces
                 WHERE team_id=:team AND started_at>=:start AND started_at<:end''' + filters + '''
                 ORDER BY started_at DESC,request_id LIMIT :limit OFFSET :offset'''),
@@ -804,7 +804,7 @@ def create_app(*, privacy_factory=PrivacyScanner.load, refund_health_transport=N
         async with app.state.engine.connect() as conn:
             row = (await conn.execute(text('''SELECT request_id,http_status,provider,cache_kind,
                 fallback_count,latency_ms,ttft_ms,upstream_http_wait_ms,residual_elapsed_ms,
-                outcome,requested_model,prompt_version,privacy_detected,guardrail,cache_eligible,
+                outcome,requested_model,prompt_version,privacy_detected,guardrail,guardrail_reason,cache_eligible,
                 session_ref,started_at,finished_at FROM request_traces
                 WHERE team_id=:team AND request_id=:id'''),
                 {'team': team_id, 'id': request_id})).mappings().one_or_none()

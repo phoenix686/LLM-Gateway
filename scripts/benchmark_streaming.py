@@ -63,20 +63,24 @@ class SyntheticStream(httpx.AsyncByteStream):
             if self.provider == "anthropic":
                 yield frame({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": PART}})
             else:
-                yield frame({"modelVersion": "test-gemini", "candidates": [{"content": {"parts": [{"text": PART}]}}]})
+                yield frame({"id":"chatcmpl_benchmark","model":"test-groq","choices":[
+                    {"index":0,"delta":{"content":PART},"finish_reason":None}]})
         if self.provider == "anthropic":
             yield frame({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 40}})
             yield frame({"type": "message_stop"})
         else:
-            yield frame({"modelVersion": "test-gemini", "candidates": [{"content": {"parts": []}, "finishReason": "STOP"}],
-                         "usageMetadata": {"promptTokenCount": 10, "totalTokenCount": 50}})
+            yield frame({"id":"chatcmpl_benchmark","model":"test-groq","choices":[
+                {"index":0,"delta":{},"finish_reason":"stop"}]})
+            yield frame({"id":"chatcmpl_benchmark","model":"test-groq","choices":[],
+                         "usage":{"prompt_tokens":10,"completion_tokens":40,"total_tokens":50}})
+            yield b"data: [DONE]\n\n"
 
 
 def upstream(request):
     host = request.url.host
-    if host not in ("api.anthropic.com", "generativelanguage.googleapis.com"):
+    if host not in ("api.anthropic.com", "api.groq.com"):
         raise RuntimeError("Unexpected synthetic upstream")
-    provider = "anthropic" if host == "api.anthropic.com" else "gemini"
+    provider = "anthropic" if host == "api.anthropic.com" else "groq"
     return httpx.Response(200, stream=SyntheticStream(provider), headers={"content-type": "text/event-stream"})
 
 
@@ -257,7 +261,7 @@ async def separate_request_group(base, key, count, chaos=False):
 
 def benchmark_app(privacy_workers):
     app = create_app(upstream_transport=httpx.MockTransport(upstream),
-                     synthetic_models={"anthropic": "test-anthropic", "gemini": "test-gemini"})
+                     synthetic_models={"anthropic": "test-anthropic", "groq": "test-groq"})
     original_lifespan = app.router.lifespan_context
 
     @asynccontextmanager

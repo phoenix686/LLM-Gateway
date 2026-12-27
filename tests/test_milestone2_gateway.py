@@ -23,10 +23,11 @@ def anthropic_reply():
             "usage": {"input_tokens": 3, "output_tokens": 2}}
 
 
-def gemini_reply():
-    return {"modelVersion": "test-gemini", "candidates": [
-        {"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
-        "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2, "totalTokenCount": 5}}
+def groq_reply():
+    return {"id": "chatcmpl_test", "object": "chat.completion", "model": "test-groq",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                     "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}}
 
 
 def fixtures(monkeypatch, handler):
@@ -34,7 +35,7 @@ def fixtures(monkeypatch, handler):
         pytest.skip("isolated PostgreSQL and Redis required")
     monkeypatch.setenv("ENABLE_EVAL_HOOKS", "true")
     return create_app(upstream_transport=httpx.MockTransport(handler),
-                      synthetic_models={"anthropic": "test-anthropic", "gemini": "test-gemini"})
+                      synthetic_models={"anthropic": "test-anthropic", "groq": "test-groq"})
 
 
 async def issue(client, **kwargs):
@@ -68,13 +69,13 @@ async def test_invalid_admission_configuration_fails_closed(monkeypatch, setting
             assert calls == []
 
 
-@pytest.mark.parametrize("failed,expected", [("anthropic", "gemini"), ("gemini", "anthropic")])
+@pytest.mark.parametrize("failed,expected", [("anthropic", "groq"), ("groq", "anthropic")])
 async def test_chaos_fallback_and_accounting(monkeypatch, failed, expected):
     calls = []
     def handler(request):
-        name = "anthropic" if request.url.host == "api.anthropic.com" else "gemini"
+        name = "anthropic" if request.url.host == "api.anthropic.com" else "groq"
         calls.append(name)
-        return httpx.Response(200, json=anthropic_reply() if name == "anthropic" else gemini_reply())
+        return httpx.Response(200, json=anthropic_reply() if name == "anthropic" else groq_reply())
     app = fixtures(monkeypatch, handler)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -233,18 +234,18 @@ async def test_team_concurrency_and_cancel_release(monkeypatch):
 async def test_retry_then_fallback_creates_one_reservation_per_attempt(monkeypatch):
     calls = []
     def handler(request):
-        name = "anthropic" if request.url.host == "api.anthropic.com" else "gemini"
+        name = "anthropic" if request.url.host == "api.anthropic.com" else "groq"
         calls.append(name)
         if name == "anthropic":
             return httpx.Response(429, headers={"Retry-After": "0"}, json={"private": "synthetic"})
-        return httpx.Response(200, json=gemini_reply())
+        return httpx.Response(200, json=groq_reply())
     app = fixtures(monkeypatch, handler)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             key = await issue(client)
             response = await send(client, key)
-            assert response.status_code == 200 and response.headers["X-Tomato-Provider"] == "gemini"
-            assert calls == ["anthropic", "anthropic", "gemini"]
+            assert response.status_code == 200 and response.headers["X-Tomato-Provider"] == "groq"
+            assert calls == ["anthropic", "anthropic", "groq"]
         async with app.state.engine.connect() as connection:
             attempts = (await connection.execute(text("""
                 SELECT a.status,a.ordinal,a.price_snapshot,a.actual_tokens,a.error_class,a.attempt_elapsed_ms FROM usage_attempts a
@@ -263,11 +264,11 @@ async def test_retry_then_fallback_creates_one_reservation_per_attempt(monkeypat
 async def test_permanent_errors_do_not_retry_same_provider(monkeypatch, status, expected_calls, expected_status):
     calls = []
     def handler(request):
-        name = "anthropic" if request.url.host == "api.anthropic.com" else "gemini"
+        name = "anthropic" if request.url.host == "api.anthropic.com" else "groq"
         calls.append(name)
         if name == "anthropic":
             return httpx.Response(status, json={"private": "synthetic"})
-        return httpx.Response(200, json=gemini_reply())
+        return httpx.Response(200, json=groq_reply())
     app = fixtures(monkeypatch, handler)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -350,13 +351,13 @@ async def test_provider_bulkhead_allows_other_provider(monkeypatch):
     release = asyncio.Event()
     calls = []
     async def handler(request):
-        name = "anthropic" if request.url.host == "api.anthropic.com" else "gemini"
+        name = "anthropic" if request.url.host == "api.anthropic.com" else "groq"
         calls.append(name)
         if name == "anthropic":
             started.set()
             await release.wait()
             return httpx.Response(200, json=anthropic_reply())
-        return httpx.Response(200, json=gemini_reply())
+        return httpx.Response(200, json=groq_reply())
     monkeypatch.setenv("PROVIDER_MAX_INFLIGHT", "1")
     app = fixtures(monkeypatch, handler)
     async with app.router.lifespan_context(app):
@@ -366,10 +367,10 @@ async def test_provider_bulkhead_allows_other_provider(monkeypatch):
             await asyncio.wait_for(started.wait(), 3)
             second = await send(client, key_b)
             assert second.status_code == 200
-            assert second.headers["X-Tomato-Provider"] == "gemini"
+            assert second.headers["X-Tomato-Provider"] == "groq"
             release.set()
             assert (await first).status_code == 200
-            assert calls == ["anthropic", "gemini"]
+            assert calls == ["anthropic", "groq"]
 
 
 async def test_redis_unavailable_rejects_before_upstream(monkeypatch):
@@ -395,9 +396,9 @@ async def test_persisted_quality_scope_and_latency_routing(monkeypatch):
     from datetime import datetime, timezone
     calls = []
     def handler(request):
-        provider = "anthropic" if request.url.host == "api.anthropic.com" else "gemini"
+        provider = "anthropic" if request.url.host == "api.anthropic.com" else "groq"
         calls.append(provider)
-        return httpx.Response(200, json=anthropic_reply() if provider == "anthropic" else gemini_reply())
+        return httpx.Response(200, json=anthropic_reply() if provider == "anthropic" else groq_reply())
     app = fixtures(monkeypatch, handler)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -414,10 +415,10 @@ async def test_persisted_quality_scope_and_latency_routing(monkeypatch):
                                          quality_task,quality_prompt_version_id)
                     VALUES (:id,:team,2,'test-anthropic','best_quality',
                             CAST(:allowed AS JSON),'refund',:prompt)
-                """), {"id":uuid4(),"team":team,"allowed":json.dumps(["test-anthropic","test-gemini"]),"prompt":prompt})
+                """), {"id":uuid4(),"team":team,"allowed":json.dumps(["test-anthropic","test-groq"]),"prompt":prompt})
                 for score_team, task, model, score in (
                     (team, "refund", "test-anthropic", "0.4"),
-                    (team, "refund", "test-gemini", "0.9"),
+                    (team, "refund", "test-groq", "0.9"),
                     (other, "refund", "test-anthropic", "1.0"),
                     (team, "unrelated", "test-anthropic", "1.0"),
                 ):
@@ -427,8 +428,8 @@ async def test_persisted_quality_scope_and_latency_routing(monkeypatch):
                     """), {"id":uuid4(),"team":score_team,"task":task,"prompt":prompt,
                            "model":model,"run":uuid4(),"score":score,"when":datetime.now(timezone.utc)})
             response = await send(client, quality_key)
-            assert response.status_code == 200 and response.headers["X-Tomato-Provider"] == "gemini"
-            assert calls == ["gemini"]
+            assert response.status_code == 200 and response.headers["X-Tomato-Provider"] == "groq"
+            assert calls == ["groq"]
 
 
 async def test_global_concurrency_is_shared_between_teams(monkeypatch):
@@ -594,18 +595,18 @@ async def test_provider_native_model_is_returned_and_recorded(monkeypatch,stream
 async def test_credential_rejection_disables_only_that_credential(monkeypatch):
     calls=[]
     def handler(request):
-        name="anthropic" if request.url.host=="api.anthropic.com" else "gemini"
+        name="anthropic" if request.url.host=="api.anthropic.com" else "groq"
         calls.append(name)
         if name=="anthropic":
             return httpx.Response(401,json={"error":"private synthetic credential"})
-        return httpx.Response(200,json=gemini_reply())
+        return httpx.Response(200,json=groq_reply())
     app=fixtures(monkeypatch,handler)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
             first,second=await issue(client),await issue(client)
-            assert (await send(client,first)).headers["X-Tomato-Provider"]=="gemini"
-            assert (await send(client,second)).headers["X-Tomato-Provider"]=="gemini"
-            assert calls==["anthropic","gemini","gemini"]
+            assert (await send(client,first)).headers["X-Tomato-Provider"]=="groq"
+            assert (await send(client,second)).headers["X-Tomato-Provider"]=="groq"
+            assert calls==["anthropic","groq","groq"]
         keys=await app.state.redis.keys(app.state.namespace+":credential:disabled:anthropic:*")
         assert len(keys)==1
         count=await app.state.redis.get(app.state.namespace+":metrics:credential_rejections")
@@ -618,10 +619,10 @@ async def test_breaker_opens_then_allows_one_half_open_probe(monkeypatch):
     calls=[]
     async def handler(request):
         nonlocal failure
-        name="anthropic" if request.url.host=="api.anthropic.com" else "gemini"
+        name="anthropic" if request.url.host=="api.anthropic.com" else "groq"
         calls.append(name)
-        if name=="gemini":
-            return httpx.Response(200,json=gemini_reply())
+        if name=="groq":
+            return httpx.Response(200,json=groq_reply())
         if failure:
             return httpx.Response(503,json={"error":"synthetic"})
         probe_started.set()
@@ -633,7 +634,7 @@ async def test_breaker_opens_then_allows_one_half_open_probe(monkeypatch):
             keys=[await issue(client) for _ in range(5)]
             for key in keys[:2]:
                 response=await send(client,key)
-                assert response.status_code==200 and response.headers["X-Tomato-Provider"]=="gemini"
+                assert response.status_code==200 and response.headers["X-Tomato-Provider"]=="groq"
             assert calls.count("anthropic")==3
             breaker=app.state.namespace+":breaker:provider:anthropic:test-anthropic"
             assert (await app.state.redis.hget(breaker,"state"))==b"open"
@@ -643,7 +644,7 @@ async def test_breaker_opens_then_allows_one_half_open_probe(monkeypatch):
             first=asyncio.create_task(send(client,keys[2]))
             await asyncio.wait_for(probe_started.wait(),3)
             parallel=await asyncio.gather(send(client,keys[3]),send(client,keys[4]))
-            assert all(response.status_code==200 and response.headers["X-Tomato-Provider"]=="gemini"
+            assert all(response.status_code==200 and response.headers["X-Tomato-Provider"]=="groq"
                        for response in parallel)
             assert calls.count("anthropic")==4
             release.set()
@@ -668,18 +669,18 @@ async def test_all_providers_unavailable_is_bounded(monkeypatch):
 async def test_retry_after_beyond_deadline_skips_retry(monkeypatch):
     calls=[]
     def handler(request):
-        name="anthropic" if request.url.host=="api.anthropic.com" else "gemini"
+        name="anthropic" if request.url.host=="api.anthropic.com" else "groq"
         calls.append(name)
         if name=="anthropic":
             return httpx.Response(429,headers={"Retry-After":"120"},json={"error":"synthetic"})
-        return httpx.Response(200,json=gemini_reply())
+        return httpx.Response(200,json=groq_reply())
     app=fixtures(monkeypatch,handler)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
             key=await issue(client)
             response=await asyncio.wait_for(send(client,key),4)
-            assert response.status_code==200 and response.headers["X-Tomato-Provider"]=="gemini"
-            assert calls==["anthropic","gemini"]
+            assert response.status_code==200 and response.headers["X-Tomato-Provider"]=="groq"
+            assert calls==["anthropic","groq"]
 
 
 async def test_known_model_forbidden_by_team_allowlist(monkeypatch):
@@ -695,7 +696,7 @@ async def test_known_model_forbidden_by_team_allowlist(monkeypatch):
                     INSERT INTO policies(id,team_id,version,primary_model_id,strategy,allowed_models)
                     VALUES (:id,:team,2,'test-anthropic','cheapest',CAST(:allowed AS JSON))
                 """),{"id":uuid4(),"team":team,"allowed":json.dumps(["test-anthropic"])})
-            response=await send(client,key,model="test-gemini")
+            response=await send(client,key,model="test-groq")
             assert response.status_code==403 and response.json()["error"]["code"]=="model_not_allowed"
             assert not calls
 
@@ -708,16 +709,41 @@ async def test_fallback_tool_origin_pins_followup_and_is_tenant_scoped(monkeypat
         if request.url.host=="api.anthropic.com":
             # An unrelated tenant's unrecorded history follows that tenant's own policy.
             return httpx.Response(200,json=anthropic_reply())
-        if any("functionResponse" in part for content in payload["contents"] for part in content["parts"]):
-            return httpx.Response(200,json={**gemini_reply(),"modelVersion":"resolved-gemini-v2"})
-        if "streamGenerateContent" in request.url.path:
-            event={"modelVersion":"resolved-gemini-v2","candidates":[
-                {"content":{"parts":[{"functionCall":{"name":"lookup","args":{"id":1}}}]},"finishReason":"STOP"}],
-                "usageMetadata":{"promptTokenCount":3,"totalTokenCount":5}}
-            return httpx.Response(200,text="data: "+json.dumps(event)+"\n\n",headers={"content-type":"text/event-stream"})
-        return httpx.Response(200,json={"modelVersion":"resolved-gemini-v2","candidates":[
-            {"content":{"parts":[{"functionCall":{"name":"lookup","args":{"id":1}}}]},"finishReason":"STOP"}],
-            "usageMetadata":{"promptTokenCount":3,"totalTokenCount":5}})
+        has_tool_result=any(message.get("role")=="tool" for message in payload["messages"])
+        if stream:
+            if has_tool_result:
+                events=[
+                    {"id":"chatcmpl-followup","model":"resolved-groq-v2","choices":[
+                        {"index":0,"delta":{"role":"assistant"},"finish_reason":None}]},
+                    {"id":"chatcmpl-followup","model":"resolved-groq-v2","choices":[
+                        {"index":0,"delta":{"content":"ok"},"finish_reason":None}]},
+                    {"id":"chatcmpl-followup","model":"resolved-groq-v2","choices":[
+                        {"index":0,"delta":{},"finish_reason":"stop"}]},
+                    {"id":"chatcmpl-followup","model":"resolved-groq-v2","choices":[],
+                     "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}},
+                ]
+            else:
+                events=[
+                    {"id":"chatcmpl-tool","model":"resolved-groq-v2","choices":[
+                        {"index":0,"delta":{"role":"assistant"},"finish_reason":None}]},
+                    {"id":"chatcmpl-tool","model":"resolved-groq-v2","choices":[
+                        {"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_groq_tool",
+                         "type":"function","function":{"name":"lookup","arguments":'{"id":1}'}}]},
+                         "finish_reason":None}]},
+                    {"id":"chatcmpl-tool","model":"resolved-groq-v2","choices":[
+                        {"index":0,"delta":{},"finish_reason":"tool_calls"}]},
+                    {"id":"chatcmpl-tool","model":"resolved-groq-v2","choices":[],
+                     "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}},
+                ]
+            data="".join("data: "+json.dumps(event)+"\n\n" for event in events)+"data: [DONE]\n\n"
+            return httpx.Response(200,text=data,headers={"content-type":"text/event-stream"})
+        message=({"role":"assistant","content":"ok"} if has_tool_result else
+                 {"role":"assistant","content":None,"tool_calls":[{"id":"call_groq_tool","type":"function",
+                  "function":{"name":"lookup","arguments":"{\"id\":1}"}}]})
+        return httpx.Response(200,json={"id":"chatcmpl-tool","object":"chat.completion",
+            "model":"resolved-groq-v2","choices":[{"index":0,"message":message,
+            "finish_reason":"stop" if has_tool_result else "tool_calls"}],
+            "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}})
     app=fixtures(monkeypatch,handler)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
@@ -726,7 +752,7 @@ async def test_fallback_tool_origin_pins_followup_and_is_tenant_scoped(monkeypat
                   "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}
             response=await client.post("/v1/chat/completions",headers={"Authorization":"Bearer "+owner,
                 "X-Tomato-Chaos":"fail-provider=anthropic"},json=body)
-            assert response.status_code==200 and response.headers["X-Tomato-Provider"]=="gemini"
+            assert response.status_code==200 and response.headers["X-Tomato-Provider"]=="groq"
             if stream:
                 chunks=[json.loads(line[5:]) for line in response.text.splitlines() if line.startswith("data: {")]
                 calls_out=[call for chunk in chunks for choice in chunk["choices"]
@@ -739,8 +765,8 @@ async def test_fallback_tool_origin_pins_followup_and_is_tenant_scoped(monkeypat
                      {"role":"tool","tool_call_id":call["id"],"content":"synthetic result"}]
             follow={"model":"auto","messages":history,"max_tokens":30}
             response=await client.post("/v1/chat/completions",headers={"Authorization":"Bearer "+owner},json=follow)
-            assert response.status_code==200 and response.headers["X-Tomato-Provider"]=="gemini"
-            assert "resolved-gemini-v2:generateContent" in calls[-1][1]
+            assert response.status_code==200 and response.headers["X-Tomato-Provider"]=="groq"
+            assert calls[-1][0]=="api.groq.com" and calls[-1][1]=="/openai/v1/chat/completions"
             response=await client.post("/v1/chat/completions",headers={"Authorization":"Bearer "+other},json=follow)
             assert response.status_code==200 and response.headers["X-Tomato-Provider"]=="anthropic"
             conflicting=await client.post("/v1/chat/completions",headers={"Authorization":"Bearer "+owner},

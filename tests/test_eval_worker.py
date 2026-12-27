@@ -162,11 +162,12 @@ async def test_pinned_matrix_runs_through_gateway_and_interruption_is_not_replay
             return httpx.Response(200, json={'id': 'msg_eval', 'model': 'test-anthropic',
                 'content': [{'type': 'text', 'text': answer}], 'stop_reason': 'end_turn',
                 'usage': {'input_tokens': 3, 'output_tokens': 2}})
-        return httpx.Response(200, json={'modelVersion': 'test-gemini',
-            'candidates': [{'content': {'parts': [{'text': '{"decision":"ineligible"}'}]}, 'finishReason': 'STOP'}],
-            'usageMetadata': {'promptTokenCount': 3, 'candidatesTokenCount': 2, 'totalTokenCount': 5}})
+        return httpx.Response(200, json={'id':'chatcmpl_test','object':'chat.completion','model':'test-groq',
+            'choices':[{'index':0,'message':{'role':'assistant','content':'{"decision":"ineligible"}'},
+                        'finish_reason':'stop'}],
+            'usage':{'prompt_tokens':3,'completion_tokens':2,'total_tokens':5}})
     app = create_app(upstream_transport=httpx.MockTransport(handler),
-                     synthetic_models={'anthropic': 'test-anthropic', 'gemini': 'test-gemini'})
+                     synthetic_models={'anthropic': 'test-anthropic', 'groq': 'test-groq'})
     schema = {'type': 'object', 'properties': {}, 'required': [], 'additionalProperties': False}
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test/') as client:
@@ -184,10 +185,10 @@ async def test_pinned_matrix_runs_through_gateway_and_interruption_is_not_replay
                 dataset, _ = await create_dataset(conn, team, 'cases', [{'category': 'eligible',
                     'input': {'message': 'Synthetic refund scenario', 'variables': {}},
                     'expected': {'decision': 'eligible'}}])
-                run, count = await create_run(conn, team, dataset, [first, second], ['test-anthropic', 'test-gemini'])
+                run, count = await create_run(conn, team, dataset, [first, second], ['test-anthropic', 'test-groq'])
                 assert count == 4
                 with pytest.raises(EvaluationNotFound):
-                    await create_run(conn, uuid4(), dataset, [first, second], ['test-anthropic', 'test-gemini'])
+                    await create_run(conn, uuid4(), dataset, [first, second], ['test-anthropic', 'test-groq'])
             assert await authenticate_worker(app.state.engine, service) == team
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test/v1/') as worker_client:
                 for _ in range(4):
@@ -201,7 +202,7 @@ async def test_pinned_matrix_runs_through_gateway_and_interruption_is_not_replay
                 assert all(row['score']['correct'] == (row['model_id'] == 'test-anthropic') for row in rows)
                 assert all(row['cost_inr'] is not None and row['usage_source'] == 'provider_reported' for row in rows)
                 assert (await conn.execute(text('SELECT status FROM eval_runs WHERE id=:id'), {'id': run})).scalar_one() == 'COMPLETED'
-                second_run, _ = await create_run(conn, team, dataset, [first, second], ['test-anthropic', 'test-gemini'])
+                second_run, _ = await create_run(conn, team, dataset, [first, second], ['test-anthropic', 'test-groq'])
             monkeypatch.setenv('EVAL_RUN_ENABLED', 'true')
             monkeypatch.setenv('EVAL_GATEWAY_KEY', service)
             monkeypatch.setenv('EVAL_RUN_ID', str(second_run))
@@ -241,18 +242,18 @@ async def test_pinned_matrix_runs_through_gateway_and_interruption_is_not_replay
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=control), base_url='http://control') as admin:
                     login = await admin.post('/api/auth/login', json={'login': username, 'password': password})
                     headers = {'Authorization': 'Bearer ' + login.json()['access_token']}
-                    for model, expected in (('test-anthropic', '1.000000000'), ('test-gemini', '0E-9')):
+                    for model, expected in (('test-anthropic', '1.000000000'), ('test-groq', '0E-9')):
                         approved = await admin.post(f'/api/admin/eval/runs/{run}/approve', headers=headers,
                             json={'task': 'cases', 'prompt_version_id': str(first), 'model_id': model})
                         assert approved.status_code == 200 and approved.json()['score'] == expected
             async with app.state.engine.begin() as conn:
                 await conn.execute(text('''INSERT INTO policies(id,team_id,version,primary_model_id,allowed_models,
-                    strategy,quality_task,quality_prompt_version_id) VALUES (:id,:team,2,'test-gemini',
+                    strategy,quality_task,quality_prompt_version_id) VALUES (:id,:team,2,'test-groq',
                     CAST(:allowed AS JSON),'best_quality','cases',:prompt)'''),
-                    {'id': uuid4(), 'team': team, 'allowed': json.dumps(['test-anthropic', 'test-gemini']), 'prompt': first})
+                    {'id': uuid4(), 'team': team, 'allowed': json.dumps(['test-anthropic', 'test-groq']), 'prompt': first})
                 decision = await resolve_routing(conn, team_id=team, requested_model='auto',
-                    request=RoutingRequest(100, 30), configured_models={'test-anthropic', 'test-gemini'},
-                    configured_providers={'anthropic', 'gemini'}, synthetic=True)
+                    request=RoutingRequest(100, 30), configured_models={'test-anthropic', 'test-groq'},
+                    configured_providers={'anthropic', 'groq'}, synthetic=True)
                 assert decision.models[0].candidate.model_id == 'test-anthropic'
 
 
@@ -283,16 +284,16 @@ async def test_thirty_case_matrix_records_all_results_and_failures(monkeypatch):
             return httpx.Response(200, json={'id': 'msg_eval', 'model': 'test-anthropic',
                 'content': [{'type': 'text', 'text': answer}], 'stop_reason': 'end_turn',
                 'usage': {'input_tokens': 3, 'output_tokens': 2}})
-        return httpx.Response(200, json={'modelVersion': 'test-gemini',
-            'candidates': [{'content': {'parts': [{'text': answer}]}, 'finishReason': 'STOP'}],
-            'usageMetadata': {'promptTokenCount': 3, 'candidatesTokenCount': 2, 'totalTokenCount': 5}})
+        return httpx.Response(200, json={'id':'chatcmpl_test','object':'chat.completion','model':'test-groq',
+            'choices':[{'index':0,'message':{'role':'assistant','content':answer},'finish_reason':'stop'}],
+            'usage':{'prompt_tokens':3,'completion_tokens':2,'total_tokens':5}})
     app = create_app(upstream_transport=httpx.MockTransport(handler),
-                     synthetic_models={'anthropic': 'test-anthropic', 'gemini': 'test-gemini'})
+                     synthetic_models={'anthropic': 'test-anthropic', 'groq': 'test-groq'})
     fixture = json.loads(Path('fixtures/refund_evaluation.json').read_text(encoding='utf-8'))
     prompts = json.loads(Path('fixtures/refund_prompt_versions.json').read_text(encoding='utf-8'))
     from scripts import milestone4_real_eval as harness
     monkeypatch.setattr(harness, 'ANTHROPIC', 'test-anthropic')
-    monkeypatch.setattr(harness, 'GEMINI', 'test-gemini')
+    monkeypatch.setattr(harness, 'GROQ', 'test-groq')
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test/') as client:
             interactive = (await client.post('/api/eval/team', json={})).json()['api_key']
@@ -327,7 +328,7 @@ async def test_thirty_case_matrix_records_all_results_and_failures(monkeypatch):
                 assert dataset.status_code == 200
                 response = await admin.post('/api/admin/eval/runs', headers=headers,
                     json={'dataset_version_id': dataset.json()['id'], 'prompt_version_ids': prompt_ids,
-                          'model_ids': ['test-anthropic', 'test-gemini']})
+                          'model_ids': ['test-anthropic', 'test-groq']})
                 assert response.status_code == 202 and response.json()['total_cases'] == 120
                 run = UUID(response.json()['run_id'])
         await harness.verify_run(app.state.engine, team, run, Decimal('1000'), Decimal('1000'))

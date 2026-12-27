@@ -47,6 +47,19 @@ async def test_cache_hit_timing_stages_are_accepted_by_trace_worker():
     assert len(parse_event(json.dumps(event))['spans']) == 2
 
 
+async def test_trace_worker_accepts_only_bounded_privacy_reason_codes():
+    event = {'event_id': str(uuid4()), 'request_id': str(uuid4()), 'team_id': None,
+             'http_status': 503, 'provider': None, 'cache_kind': None, 'fallback_count': None,
+             'latency_ms': 2.0, 'started_at': '2026-01-01T00:00:00+00:00',
+             'finished_at': '2026-01-01T00:00:00+00:00',
+             'guardrail': 'privacy_unavailable', 'guardrail_reason': 'analysis_timeout'}
+    parsed = parse_event(json.dumps(event))
+    assert parsed['guardrail_reason'] == 'analysis_timeout'
+    event['guardrail_reason'] = 'PAN 4111111111111111'
+    with pytest.raises(ValueError, match='Invalid trace event'):
+        parse_event(json.dumps(event))
+
+
 async def test_publisher_is_bounded_and_counts_drops():
     publisher = TracePublisher(None, 'unused', capacity=1)
     publisher.submit({'event_id': 'first'})

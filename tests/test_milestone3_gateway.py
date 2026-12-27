@@ -251,23 +251,29 @@ async def test_stream_fallback_before_any_sanitized_content(monkeypatch):
             frames=[{'type':'message_start','message':{'model':'test-anthropic','usage':{'input_tokens':3}}},
                     {'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':'synthetic.test@'}}]
             return httpx.Response(200,text=''.join('data: '+json.dumps(frame)+'\n\n' for frame in frames)+'data: broken\n\n')
-        event={'modelVersion':'test-gemini','candidates':[{'content':{'parts':[{'text':'safe'}]},'finishReason':'STOP'}],
-               'usageMetadata':{'promptTokenCount':3,'totalTokenCount':5}}
-        return httpx.Response(200,text='data: '+json.dumps(event)+'\n\n')
+        events=[
+            {'id':'chatcmpl_safe','model':'test-groq','choices':[{'index':0,'delta':{'role':'assistant'},'finish_reason':None}]},
+            {'id':'chatcmpl_safe','model':'test-groq','choices':[{'index':0,'delta':{'content':'safe'},'finish_reason':None}]},
+            {'id':'chatcmpl_safe','model':'test-groq','choices':[{'index':0,'delta':{},'finish_reason':'stop'}]},
+            {'id':'chatcmpl_safe','model':'test-groq','choices':[],
+             'usage':{'prompt_tokens':3,'completion_tokens':2,'total_tokens':5}},
+        ]
+        data=''.join('data: '+json.dumps(event)+'\n\n' for event in events)+'data: [DONE]\n\n'
+        return httpx.Response(200,text=data,headers={'content-type':'text/event-stream'})
     if not os.getenv('RUN_LOCAL_INFRA_TESTS'):
         pytest.skip('isolated PostgreSQL and Redis required')
     monkeypatch.setenv('ENABLE_EVAL_HOOKS','true')
     app=create_app(upstream_transport=httpx.MockTransport(handler),
-                   synthetic_models={'anthropic':'test-anthropic','gemini':'test-gemini'})
+                   synthetic_models={'anthropic':'test-anthropic','groq':'test-groq'})
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
             key=await team(client)
             response=await client.post('/v1/chat/completions',headers={'Authorization':'Bearer '+key},
                                        json=payload(stream=True))
-            assert response.status_code==200 and response.headers['x-tomato-provider']=='gemini'
+            assert response.status_code==200 and response.headers['x-tomato-provider']=='groq'
             assert 'safe' in response.text and '[DONE]' in response.text
             assert 'synthetic.test@' not in response.text
-            assert calls==['api.anthropic.com','generativelanguage.googleapis.com']
+            assert calls==['api.anthropic.com','api.groq.com']
 
 
 async def test_stream_scanner_failure_does_not_commit_or_retry(monkeypatch):
@@ -455,6 +461,7 @@ async def test_streamed_cache_hit_privacy_timeout_fails_closed_and_recovers(monk
             traces = [json.loads(fields[b'event']) for _, fields in entries]
             trace = next(event for event in traces if event['request_id'] == failed.headers['x-request-id'])
             assert trace['http_status'] == 503 and trace['guardrail'] == 'privacy_unavailable'
+            assert trace['guardrail_reason'] == 'analysis_timeout'
             stages = {span['stage'] for span in trace['spans']}
             assert {'cache_lookup', 'cache_budget', 'privacy_cache_output'} <= stages
             from apps.trace_worker.worker import parse_event
@@ -625,14 +632,14 @@ async def test_chaos_bypasses_existing_cache_and_calls_alternative(monkeypatch):
         calls.append(request.url.host)
         if request.url.host=='api.anthropic.com':
             return httpx.Response(200,json=reply('Synthetic answer.'))
-        return httpx.Response(200,json={'modelVersion':'test-gemini','candidates':[{'content':{'parts':[
-            {'text':'Synthetic alternative.'}]},'finishReason':'STOP'}],
-            'usageMetadata':{'promptTokenCount':3,'candidatesTokenCount':2,'totalTokenCount':5}})
+        return httpx.Response(200,json={'id':'chatcmpl_test','object':'chat.completion','model':'test-groq',
+            'choices':[{'index':0,'message':{'role':'assistant','content':'Synthetic alternative.'},'finish_reason':'stop'}],
+            'usage':{'prompt_tokens':3,'completion_tokens':2,'total_tokens':5}})
     class Embedder:
         def encode(self, value):
             return [1.0]+[0.0]*383
     app=create_app(upstream_transport=httpx.MockTransport(handler),
-                   synthetic_models={'anthropic':'test-anthropic','gemini':'test-gemini'})
+                   synthetic_models={'anthropic':'test-anthropic','groq':'test-groq'})
     async with app.router.lifespan_context(app):
         app.state.embedder=Embedder()
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
@@ -653,8 +660,8 @@ async def test_chaos_bypasses_existing_cache_and_calls_alternative(monkeypatch):
             chaos=await client.post('/v1/chat/completions',headers={**headers,'X-Tomato-Chaos':'fail-provider=anthropic'},json=body)
             assert first.status_code==200 and cached.headers['x-tomato-cache']=='exact'
             assert chaos.status_code==200 and chaos.headers['x-tomato-cache']=='bypass'
-            assert chaos.headers['x-tomato-provider']=='gemini'
-            assert calls==['api.anthropic.com','generativelanguage.googleapis.com']
+            assert chaos.headers['x-tomato-provider']=='groq'
+            assert calls==['api.anthropic.com','api.groq.com']
 
 
 @pytest.mark.timeout(120)

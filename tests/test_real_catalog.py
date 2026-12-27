@@ -25,17 +25,18 @@ async def test_real_catalog_prices_and_native_model_with_mock_transport(monkeypa
             return httpx.Response(200,json={"id":"msg_synthetic","model":"claude-haiku-5-5",
                 "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
                 "usage":{"input_tokens":3,"output_tokens":2}})
-        return httpx.Response(200,json={"modelVersion":"gemini-2.5-flash-lite","candidates":[
-            {"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],
-            "usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}})
+        return httpx.Response(200,json={"id":"chatcmpl_synthetic","object":"chat.completion",
+            "model":"openai/gpt-oss-20b","choices":[{"index":0,
+            "message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}})
     app=create_app(upstream_transport=httpx.MockTransport(handler),
-        synthetic_models={"anthropic":"claude-haiku-5-5","gemini":"gemini-2.5-flash-lite"},
+        synthetic_models={"anthropic":"claude-haiku-5-5","groq":"openai/gpt-oss-20b"},
         test_namespace="test:real-catalog:"+uuid4().hex)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
             key=(await client.post("/api/eval/team",json={"budget_inr":1})).json()["api_key"]
             expected=[("claude-haiku-5-5","claude-haiku-5-5",Decimal("0.000120060")),
-                      ("gemini-2.5-flash-lite","gemini-2.5-flash-lite",Decimal("0.000101589"))]
+                      ("openai/gpt-oss-20b","openai/gpt-oss-20b",Decimal("0.000113594"))]
             for model,native,amount in expected:
                 response=await client.post("/v1/chat/completions",headers={"Authorization":"Bearer "+key},
                     json={"model":model,"messages":[{"role":"user","content":"synthetic"}],"max_tokens":30})
@@ -142,15 +143,15 @@ async def test_paid_smoke_harness_with_synthetic_provider_transport(monkeypatch,
 
     class SyntheticProviders(httpx.AsyncBaseTransport):
         def __init__(self, *keys):
-            self.anthropic, self.gemini = Counter(), Counter()
+            self.anthropic, self.groq = Counter(), Counter()
 
         async def handle_async_request(self, request):
             is_anthropic = request.url.host == "api.anthropic.com"
-            counter = self.anthropic if is_anthropic else self.gemini
+            counter = self.anthropic if is_anthropic else self.groq
             counter.calls += 1
             counter.counted_input += 3
             payload = json.loads(await request.aread())
-            stream = payload.get("stream") or ":streamGenerateContent" in request.url.path
+            stream = payload.get("stream")
             if is_anthropic:
                 if not stream:
                     return httpx.Response(200, json={"id":"synthetic", "model":"claude-haiku-5-5",
@@ -162,21 +163,32 @@ async def test_paid_smoke_harness_with_synthetic_provider_transport(monkeypatch,
                     {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}},
                     {"type":"message_stop"}]
             else:
-                event = {"modelVersion":"gemini-2.5-flash-lite","candidates":[{"content":{"parts":[{"text":"ok"}]},
-                         "finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,
-                         "candidatesTokenCount":2,"totalTokenCount":5}}
                 if not stream:
-                    return httpx.Response(200, json=event)
-                events = [event]
+                    return httpx.Response(200, json={"id":"chatcmpl_synthetic","object":"chat.completion",
+                        "model":"openai/gpt-oss-20b","choices":[{"index":0,
+                        "message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}})
+                events = [
+                    {"id":"chatcmpl_synthetic","model":"openai/gpt-oss-20b","choices":[
+                        {"index":0,"delta":{"role":"assistant"},"finish_reason":None}]},
+                    {"id":"chatcmpl_synthetic","model":"openai/gpt-oss-20b","choices":[
+                        {"index":0,"delta":{"content":"ok"},"finish_reason":None}]},
+                    {"id":"chatcmpl_synthetic","model":"openai/gpt-oss-20b","choices":[
+                        {"index":0,"delta":{},"finish_reason":"stop"}]},
+                    {"id":"chatcmpl_synthetic","model":"openai/gpt-oss-20b","choices":[],
+                     "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}},
+                ]
             data = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+            if not is_anthropic and stream:
+                data += "data: [DONE]\n\n"
             return httpx.Response(200, content=data.encode(), headers={"content-type":"text/event-stream"})
 
     monkeypatch.setenv("RUN_REAL_PROVIDERS", "1")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic")
-    monkeypatch.setenv("GEMINI_API_KEY", "synthetic")
+    monkeypatch.setenv("GROQ_API_KEY", "synthetic")
     monkeypatch.setattr(smoke, "BoundedProviders", SyntheticProviders)
     assert await smoke.run() == 0
     output = capsys.readouterr().out
     assert "actual model=claude-haiku-5-5" in output
-    assert "actual model=gemini-2.5-flash-lite" in output
+    assert "actual model=openai/gpt-oss-20b" in output
     assert output.count(": passed;") == 6

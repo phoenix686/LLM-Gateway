@@ -12,7 +12,7 @@ async def scan(pool, function, *args):
     try:
         return await pool.run(function, *args)
     except TimeoutError:
-        raise PrivacyUnavailable("Privacy analysis unavailable") from None
+        raise PrivacyUnavailable("Privacy analysis unavailable", reason_code='analysis_timeout') from None
 
 
 async def open_secure_stream(context, scanner, pool, topics=()):
@@ -68,10 +68,10 @@ async def secure_events(opened, scanner, pool, topics=()):
             content = delta.pop("content", None)
             if content is not None:
                 if not isinstance(content, str):
-                    raise PrivacyUnavailable("Invalid stream content")
+                    raise PrivacyUnavailable("Invalid stream content", reason_code='invalid_stream_content')
                 total_bytes += len(content.encode('utf-8'))
                 if total_bytes > 262144:
-                    raise PrivacyUnavailable("Response too large")
+                    raise PrivacyUnavailable("Response too large", reason_code='response_limit')
                 pending_text += content
                 ready, pending_text = await scan(pool, scanner.prefix, pending_text, topics)
                 if ready:
@@ -84,17 +84,17 @@ async def secure_events(opened, scanner, pool, topics=()):
                     function = dict(call.get("function") or {})
                     fragment = function.pop("arguments", "")
                     if not isinstance(fragment, str):
-                        raise PrivacyUnavailable("Invalid tool arguments")
+                        raise PrivacyUnavailable("Invalid tool arguments", reason_code='invalid_tool_arguments')
                     total_bytes += len(fragment.encode('utf-8'))
                     if total_bytes > 262144:
-                        raise PrivacyUnavailable("Tool arguments too large")
+                        raise PrivacyUnavailable("Tool arguments too large", reason_code='tool_argument_limit')
                     buffered = buffered_calls.setdefault(index, {"index":index, "type":"function", "function":{"arguments":""}})
                     buffered["function"]["arguments"] += fragment
                     if len(buffered["function"]["arguments"]) > 262144:
-                        raise PrivacyUnavailable("Tool arguments too large")
+                        raise PrivacyUnavailable("Tool arguments too large", reason_code='tool_argument_limit')
                     for label in (call.get("id"), function.get("name")):
                         if label and sensitive_identifier(label):
-                            raise PrivacyUnavailable("Sensitive tool identifier")
+                            raise PrivacyUnavailable("Sensitive tool identifier", reason_code='sensitive_identifier')
                     if call.get("id"):
                         buffered["id"] = call["id"]
                     if function.get("name"):
@@ -119,7 +119,7 @@ async def secure_events(opened, scanner, pool, topics=()):
                         clean, _ = await scan(pool, scanner.structured, parsed)
                         enforce_topics(list(string_values(clean)), topics)
                     except (TypeError, ValueError, RecursionError):
-                        raise PrivacyUnavailable("Invalid tool arguments") from None
+                        raise PrivacyUnavailable("Invalid tool arguments", reason_code='invalid_tool_arguments') from None
                     call["function"]["arguments"] = json.dumps(clean, separators=(",", ":"))
                     yield {"tool_calls":[call]}, None, None
                 buffered_calls.clear()

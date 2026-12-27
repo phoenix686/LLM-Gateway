@@ -19,9 +19,10 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from apps.eval_worker.worker import authenticate_worker, run_one
 from apps.gateway.main import create_app
+from apps.gateway.catalog import conservative_input_tokens
 
 ANTHROPIC = 'claude-haiku-5-5'
-GEMINI = 'gemini-2.5-flash-lite'
+GROQ = 'openai/gpt-oss-20b'
 MAX_PER_PROVIDER = 60
 MAX_INPUT_ESTIMATE = 1024
 MAX_OUTPUT = 512
@@ -30,21 +31,21 @@ MAX_OUTPUT = 512
 class BoundedEvaluationTransport(httpx.AsyncBaseTransport):
     """Allow only two model destinations, bounded generation and count calls."""
 
-    def __init__(self, anthropic_key, gemini_key, *, counter_transport=None, generation_transport=None):
-        self.keys = {'anthropic': anthropic_key, 'gemini': gemini_key}
+    def __init__(self, anthropic_key, groq_key, *, counter_transport=None, generation_transport=None):
+        self.keys = {'anthropic': anthropic_key, 'groq': groq_key}
         self.counter = httpx.AsyncClient(transport=counter_transport or httpx.AsyncHTTPTransport(retries=0), timeout=20)
         self.generation = generation_transport or httpx.AsyncHTTPTransport(retries=0)
-        self.count_calls = {'anthropic': 0, 'gemini': 0}
-        self.generation_calls = {'anthropic': 0, 'gemini': 0}
-        self.input_estimates = {'anthropic': 0, 'gemini': 0}
+        self.count_calls = {'anthropic': 0, 'groq': 0}
+        self.generation_calls = {'anthropic': 0, 'groq': 0}
+        self.input_estimates = {'anthropic': 0, 'groq': 0}
 
     async def handle_async_request(self, request):
         url = str(request.url)
         anthropic_url = 'https://api.anthropic.com/v1/messages'
-        gemini_base = f'https://generativelanguage.googleapis.com/v1beta/models/{GEMINI}'
-        if request.method != 'POST' or url not in (anthropic_url, gemini_base + ':generateContent'):
+        groq_url = 'https://api.groq.com/openai/v1/chat/completions'
+        if request.method != 'POST' or url not in (anthropic_url, groq_url):
             raise ValueError('Unexpected provider destination')
-        provider = 'anthropic' if url == anthropic_url else 'gemini'
+        provider = 'anthropic' if url == anthropic_url else 'groq'
         if self.count_calls[provider] >= MAX_PER_PROVIDER or self.generation_calls[provider] >= MAX_PER_PROVIDER:
             raise ValueError('Approved provider call ceiling exceeded')
         data = json.loads(await request.aread())
@@ -55,22 +56,25 @@ class BoundedEvaluationTransport(httpx.AsyncBaseTransport):
             count_headers = {'x-api-key': self.keys[provider], 'anthropic-version': '2023-06-01'}
             count_payload = {name: value for name, value in data.items() if name not in ('max_tokens', 'stream', 'thinking')}
         else:
-            if data.get('generationConfig', {}).get('maxOutputTokens') != MAX_OUTPUT or data.get('tools'):
+            if (data.get('model') != GROQ or data.get('max_tokens') != MAX_OUTPUT
+                    or data.get('stream') or data.get('tools')):
                 raise ValueError('Unexpected provider request')
-            count_url = gemini_base + ':countTokens'
-            count_headers = {'x-goog-api-key': self.keys[provider]}
-            count_payload = {'generateContentRequest': {'model': 'models/' + GEMINI, **data}}
-        self.count_calls[provider] += 1
-        count_response = await self.counter.post(count_url, headers=count_headers, json=count_payload)
-        if count_response.status_code != 200:
-            raise ValueError('Provider token count unavailable')
-        counts = count_response.json()
-        tokens = counts.get('input_tokens' if provider == 'anthropic' else 'totalTokens')
+            tokens = conservative_input_tokens(data)
+            count_url = None
+        if provider == 'anthropic':
+            self.count_calls[provider] += 1
+            count_response = await self.counter.post(count_url, headers=count_headers, json=count_payload)
+            if count_response.status_code != 200:
+                raise ValueError('Provider token count unavailable')
+            tokens = count_response.json().get('input_tokens')
         if type(tokens) is not int or not 1 <= tokens <= MAX_INPUT_ESTIMATE:
             raise ValueError('Provider input estimate exceeds approved limit')
         self.input_estimates[provider] += tokens
         self.generation_calls[provider] += 1
-        request.headers['x-api-key' if provider == 'anthropic' else 'x-goog-api-key'] = self.keys[provider]
+        if provider == 'anthropic':
+            request.headers['x-api-key'] = self.keys[provider]
+        else:
+            request.headers['Authorization'] = 'Bearer ' + self.keys[provider]
         return await self.generation.handle_async_request(request)
 
     async def aclose(self):
@@ -121,7 +125,7 @@ async def verify_run(engine, team, run_id, cap, global_cap):
             raise ValueError('Run must contain 120 fresh pending cases')
         groups = {}
         for row in rows:
-            if (row['model_id'] not in (ANTHROPIC, GEMINI) or row['template_name'] != prompts['name']
+            if (row['model_id'] not in (ANTHROPIC, GROQ) or row['template_name'] != prompts['name']
                     or row['template_team'] != team or row['case_id'] not in case_ids
                     or row['content'] not in prompts['versions'] or row['variables_schema'] != prompts['variables_schema']):
                 raise ValueError('Run prompt or model differs from reviewed fixtures')
@@ -150,8 +154,8 @@ async def main():
         if os.environ.get('EVAL_MAX_CALLS') != '120':
             raise ValueError()
         eval_key = os.environ['EVAL_GATEWAY_KEY']
-        anthropic_key, gemini_key = os.environ['ANTHROPIC_API_KEY'], os.environ['GEMINI_API_KEY']
-        if not anthropic_key.strip() or not gemini_key.strip():
+        anthropic_key, groq_key = os.environ['ANTHROPIC_API_KEY'], os.environ['GROQ_API_KEY']
+        if not anthropic_key.strip() or not groq_key.strip():
             raise ValueError()
     except (KeyError, ValueError, InvalidOperation):
         raise RuntimeError('Explicit run, credentials, call ceiling and approved budget cap are required') from None
@@ -162,9 +166,9 @@ async def main():
     try:
         team = await authenticate_worker(engine, eval_key)
         await verify_run(engine, team, run_id, cap, global_cap)
-        transport = BoundedEvaluationTransport(anthropic_key, gemini_key)
+        transport = BoundedEvaluationTransport(anthropic_key, groq_key)
         os.environ['ENABLE_EVAL_HOOKS'] = 'false'
-        app = create_app(upstream_transport=transport, synthetic_models={'anthropic': ANTHROPIC, 'gemini': GEMINI})
+        app = create_app(upstream_transport=transport, synthetic_models={'anthropic': ANTHROPIC, 'groq': GROQ})
         listener = socket.socket()
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]

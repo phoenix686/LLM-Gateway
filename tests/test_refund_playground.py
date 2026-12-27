@@ -79,7 +79,7 @@ async def playground(monkeypatch, *, malicious=False, target_other=False, target
 
     models = {'anthropic': 'test-anthropic'}
     if synthetic_upstream:
-        models['gemini'] = 'test-gemini'
+        models['groq'] = 'test-groq'
     gateway = create_gateway(upstream_transport=outbound_transport or httpx.MockTransport(synthetic_upstream or upstream),
                              synthetic_models=models)
     async with gateway.router.lifespan_context(gateway):
@@ -90,10 +90,10 @@ async def playground(monkeypatch, *, malicious=False, target_other=False, target
         async with gateway.state.engine.begin() as conn:
             if synthetic_upstream:
                 original_ranks = (await conn.execute(text('''SELECT id,bootstrap_quality_rank FROM models
-                    WHERE id IN ('test-anthropic','test-gemini')'''))).mappings().all()
+                    WHERE id IN ('test-anthropic','test-groq')'''))).mappings().all()
                 await conn.execute(text('''UPDATE models SET bootstrap_quality_rank=
                     CASE WHEN provider=:primary THEN 1 ELSE 2 END
-                    WHERE id IN ('test-anthropic','test-gemini')'''), {'primary': primary_provider})
+                    WHERE id IN ('test-anthropic','test-groq')'''), {'primary': primary_provider})
                 await conn.execute(text('''INSERT INTO policies
                     (id,team_id,version,primary_model_id,allowed_models,strategy)
                     SELECT :id,team_id,2,primary_model_id,allowed_models,'best_quality'
@@ -141,7 +141,7 @@ async def login(client, username, password):
 class MockRefundBoundary:
     """Local simulation only; its supplied counts are not provider token counts."""
     def __init__(self):
-        self.calls = {'anthropic': 0, 'gemini': 0}
+        self.calls = {'anthropic': 0, 'groq': 0}
         self.scenario_calls = 0
         self.count_calls = 0
         self.stopped = False
@@ -170,16 +170,16 @@ async def test_mock_refund_boundary_fails_closed():
         boundary.preflight('anthropic', 128, 1025)
     with pytest.raises(ValueError, match='stopped'):
         boundary.next_scenario()
-    assert boundary.calls == {'anthropic': 1, 'gemini': 0}
+    assert boundary.calls == {'anthropic': 1, 'groq': 0}
 
     boundary = MockRefundBoundary()
-    for provider in ('anthropic', 'anthropic', 'gemini', 'gemini'):
+    for provider in ('anthropic', 'anthropic', 'groq', 'groq'):
         boundary.next_scenario()
         boundary.preflight(provider, 128, 100)
         boundary.preflight(provider, 128, 100)
-    assert boundary.calls == {'anthropic': 4, 'gemini': 4} and boundary.count_calls == 8
+    assert boundary.calls == {'anthropic': 4, 'groq': 4} and boundary.count_calls == 8
     with pytest.raises(ValueError, match='safety limit'):
-        boundary.preflight('gemini', 128, 100)
+        boundary.preflight('groq', 128, 100)
 
     boundary = MockRefundBoundary()
     boundary.preflight('anthropic', 128, 100)
@@ -502,9 +502,9 @@ async def test_playground_gateway_tool_loop_and_explicit_confirmation(monkeypatc
 
 @pytest.mark.parametrize(('primary', 'excluded', 'expected', 'approve'), [
     ('anthropic', None, 'anthropic', False),
-    ('gemini', None, 'gemini', True),
-    ('anthropic', 'anthropic', 'gemini', False),
-    ('gemini', 'gemini', 'anthropic', True),
+    ('groq', None, 'groq', True),
+    ('anthropic', 'anthropic', 'groq', False),
+    ('groq', 'groq', 'anthropic', True),
 ])
 async def test_mock_bounded_provider_proposal(monkeypatch, primary, excluded, expected, approve):
     """Mock-only rehearsal: the token-count result and output override are not live guards."""
@@ -528,12 +528,12 @@ async def test_mock_bounded_provider_proposal(monkeypatch, primary, excluded, ex
         return await original_agent(engine, proxy, token, message, **kwargs)
 
     def upstream(request):
-        hosts = {'api.anthropic.com': 'anthropic', 'generativelanguage.googleapis.com': 'gemini'}
+        hosts = {'api.anthropic.com': 'anthropic', 'api.groq.com': 'groq'}
         provider = hosts.get(request.url.host)
         if provider != expected or len(provider_calls) >= 2:
             raise AssertionError('Unexpected provider or extra generation')
         body = json.loads(request.content)
-        output_limit = body.get('max_tokens') if provider == 'anthropic' else body['generationConfig']['maxOutputTokens']
+        output_limit = body.get('max_tokens')
         assert output_limit == 128
         boundary.preflight(provider, output_limit, simulated_input=100)
         if provider == 'anthropic':
@@ -547,12 +547,15 @@ async def test_mock_bounded_provider_proposal(monkeypatch, primary, excluded, ex
                       'stop_reason': 'end_turn' if followup else 'tool_use',
                       'usage': {'input_tokens': 100, 'output_tokens': 5}}
         else:
-            followup = any('functionResponse' in part for item in body['contents'] for part in item['parts'])
-            parts = ([{'text': 'Synthetic order located.'}] if followup else
-                     [{'functionCall': {'name': 'get_order', 'args': {'reference': SELECTED_ORDER}}}])
-            result = {'modelVersion': 'test-gemini',
-                      'candidates': [{'content': {'parts': parts}, 'finishReason': 'STOP'}],
-                      'usageMetadata': {'promptTokenCount': 100, 'candidatesTokenCount': 5, 'totalTokenCount': 105}}
+            followup = any(item.get('role') == 'tool' for item in body['messages'])
+            message = ({'role': 'assistant', 'content': 'Synthetic order located.'} if followup else
+                       {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 'call_synthetic',
+                        'type': 'function', 'function': {'name': 'get_order',
+                        'arguments': json.dumps({'reference': SELECTED_ORDER})}}]})
+            result = {'id': 'chatcmpl_synthetic', 'object': 'chat.completion', 'model': 'test-groq',
+                      'choices': [{'index': 0, 'message': message,
+                                   'finish_reason': 'stop' if followup else 'tool_calls'}],
+                      'usage': {'prompt_tokens': 100, 'completion_tokens': 5, 'total_tokens': 105}}
         assert followup == bool(provider_calls)
         provider_calls.append(provider)
         return httpx.Response(200, json=result)

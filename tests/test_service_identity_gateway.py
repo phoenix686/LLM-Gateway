@@ -27,7 +27,7 @@ async def test_service_keys_bypass_cache_and_cannot_fallback(monkeypatch, purpos
             'content': [{'type': 'text', 'text': 'synthetic'}], 'stop_reason': 'end_turn',
             'usage': {'input_tokens': 3, 'output_tokens': 2}})
     app = create_app(upstream_transport=httpx.MockTransport(handler),
-                     synthetic_models={'anthropic': 'test-anthropic', 'gemini': 'test-gemini'})
+                     synthetic_models={'anthropic': 'test-anthropic', 'groq': 'test-groq'})
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
             interactive = (await client.post('/api/eval/team', json={})).json()['api_key']

@@ -110,6 +110,7 @@ class RequestIdMiddleware:
                         'prompt_version': scope['state'].get('prompt_version'),
                         'privacy_detected': scope['state'].get('trace_privacy_detected'),
                         'guardrail': scope['state'].get('trace_guardrail'),
+                        'guardrail_reason': scope['state'].get('trace_guardrail_reason'),
                         'cache_eligible': scope['state'].get('trace_cache_eligible'),
                         'session_ref': scope['state'].get('trace_session_ref'),
                         'spans': timing['spans'],
@@ -269,6 +270,7 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
     @app.exception_handler(PrivacyUnavailable)
     async def privacy_unavailable(request, exc):
         request.state.trace_guardrail = 'privacy_unavailable'
+        request.state.trace_guardrail_reason = exc.reason_code
         return error(503,'dependency_unavailable','Privacy controls unavailable')
 
     @app.exception_handler(TopicBlocked)
@@ -424,7 +426,7 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
         if upstream_transport is None and not app.state.synthetic_demo:
             return error(503,'dependency_unavailable','Gateway safety controls unavailable')
         if app.state.privacy is None:
-            raise PrivacyUnavailable()
+            raise PrivacyUnavailable(reason_code='analyzer_unavailable')
         payload=body.model_dump(exclude_none=True, by_alias=True)
         prompt = payload.pop('tomato_prompt', None)
         if prompt is not None:
@@ -443,7 +445,7 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
                     app.state.privacy.request, payload, identity['blocked_topics'])
             request.state.trace_privacy_detected = privacy_found
         except TimeoutError:
-            raise PrivacyUnavailable() from None
+            raise PrivacyUnavailable(reason_code='analysis_timeout') from None
         schema = None
         if payload.get('response_format'):
             schema = payload['response_format']['json_schema']['schema']
@@ -488,7 +490,7 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
                                 result = await app.state.privacy_pool.run(app.state.privacy.response,
                                     hit['sanitized_response'], identity['blocked_topics'])
                             except TimeoutError:
-                                raise PrivacyUnavailable() from None
+                                raise PrivacyUnavailable(reason_code='analysis_timeout') from None
                         result['id'] = 'chatcmpl-'+uuid4().hex
                         result['created'] = int(time.time())
                         result['usage'] = {'prompt_tokens':0,'completion_tokens':0,'total_tokens':0}
@@ -598,6 +600,7 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
                         request.state.trace_guardrail = 'blocked_topic'
                     elif isinstance(exc, PrivacyUnavailable):
                         request.state.trace_guardrail = 'privacy_unavailable'
+                        request.state.trace_guardrail_reason = exc.reason_code
                     yield 'data: '+json.dumps({'error':{'message':'Provider stream failed',
                           'type':'server_error','code':'provider_unavailable','param':None}})+'\n\n'
                 finally:
@@ -617,12 +620,12 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
                 with trace_stage('privacy_output'):
                     result = await app.state.privacy_pool.run(app.state.privacy.response, result, identity['blocked_topics'])
             except TimeoutError:
-                raise PrivacyUnavailable() from None
+                raise PrivacyUnavailable(reason_code='analysis_timeout') from None
             try:
                 schema_valid = (schema is None or await app.state.privacy_pool.run(
                     valid_output,result['choices'][0]['message']['content'],schema))
             except TimeoutError:
-                raise PrivacyUnavailable() from None
+                raise PrivacyUnavailable(reason_code='analysis_timeout') from None
             if not schema_valid:
                 safe_output = result['choices'][0]['message']['content'] or ''
                 original_usage = result.get('usage')
@@ -643,14 +646,14 @@ def create_app(*, upstream_transport=None, synthetic_models=None, test_namespace
                     _,result = await complete(context,attempt_limit=1)
                     result = await app.state.privacy_pool.run(app.state.privacy.response, result, identity['blocked_topics'])
                 except TimeoutError:
-                    raise PrivacyUnavailable() from None
+                    raise PrivacyUnavailable(reason_code='analysis_timeout') from None
                 except AdmissionRejected:
                     return error(502,'invalid_model_output','Model output failed validation')
                 try:
                     repaired_valid = await app.state.privacy_pool.run(
                         valid_output,result['choices'][0]['message']['content'],schema)
                 except TimeoutError:
-                    raise PrivacyUnavailable() from None
+                    raise PrivacyUnavailable(reason_code='analysis_timeout') from None
                 if not repaired_valid:
                     return error(502,'invalid_model_output','Model output failed validation')
                 result['usage'] = combined_usage(original_usage, result.get('usage'))

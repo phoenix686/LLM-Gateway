@@ -122,21 +122,23 @@ async def test_separate_client_process_completes_loopback_streams():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["anthropic", "gemini"])
+@pytest.mark.parametrize("provider", ["anthropic", "groq"])
 async def test_synthetic_upstream_produces_fixed_sse(provider, monkeypatch):
     async def no_wait(_):
         pass
 
     monkeypatch.setattr(benchmark.asyncio, "sleep", no_wait)
     frames = [json.loads(chunk.decode().removeprefix("data: ").strip())
-              async for chunk in benchmark.SyntheticStream(provider)]
+              async for chunk in benchmark.SyntheticStream(provider)
+              if chunk.decode().removeprefix("data: ").strip() != '[DONE]']
     if provider == "anthropic":
         pieces = [frame["delta"]["text"] for frame in frames if frame["type"] == "content_block_delta"]
         assert frames[-1]["type"] == "message_stop"
     else:
-        pieces = [part["text"] for frame in frames for candidate in frame["candidates"]
-                  for part in candidate["content"]["parts"]]
-        assert frames[-1]["candidates"][0]["finishReason"] == "STOP"
+        pieces = [frame["choices"][0]["delta"]["content"] for frame in frames
+                  if frame.get("choices") and frame["choices"][0].get("delta", {}).get("content")]
+        assert frames[-2]["choices"][0]["finish_reason"] == "stop"
+        assert frames[-1]["usage"]["total_tokens"] == 50
     assert pieces == [benchmark.PART] * 4
 
 

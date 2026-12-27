@@ -17,19 +17,19 @@ import uvicorn
 from sqlalchemy import text
 
 from apps.gateway.main import create_app
-from scripts import anthropic_smoke, gemini_smoke
+from scripts import anthropic_smoke, groq_smoke
 
 
 class BoundedProviders(httpx.AsyncBaseTransport):
-    def __init__(self, anthropic_key, gemini_key):
+    def __init__(self, anthropic_key, groq_key):
         self.anthropic=anthropic_smoke.LimitedTransport(anthropic_key)
-        self.gemini=gemini_smoke.LimitedTransport(gemini_key)
+        self.groq=groq_smoke.LimitedTransport(groq_key)
 
     async def handle_async_request(self, request):
         if request.url.host == "api.anthropic.com":
             provider=self.anthropic
-        elif request.url.host == "generativelanguage.googleapis.com":
-            provider=self.gemini
+        elif request.url.host == "api.groq.com":
+            provider=self.groq
         else:
             raise ValueError("Unexpected provider destination")
         if provider.calls >= 3:
@@ -38,14 +38,14 @@ class BoundedProviders(httpx.AsyncBaseTransport):
 
     async def aclose(self):
         await self.anthropic.aclose()
-        await self.gemini.aclose()
+        await self.groq.aclose()
 
 
 async def run():
     if os.getenv("RUN_REAL_PROVIDERS") != "1":
         print("Paid test disabled")
         return 2
-    keys=[os.getenv(name, "").strip() for name in ("ANTHROPIC_API_KEY","GEMINI_API_KEY")]
+    keys=[os.getenv(name, "").strip() for name in ("ANTHROPIC_API_KEY","GROQ_API_KEY")]
     if not all(keys):
         print("Provider credential unavailable")
         return 2
@@ -57,7 +57,7 @@ async def run():
     os.environ["GLOBAL_TOKEN_BUDGET"]="100000"
     transport=BoundedProviders(*keys)
     app=create_app(upstream_transport=transport,synthetic_models={
-        "anthropic":anthropic_smoke.MODEL,"gemini":gemini_smoke.MODEL})
+        "anthropic":anthropic_smoke.MODEL,"groq":groq_smoke.MODEL})
     listener=socket.socket()
     listener.bind(("127.0.0.1",0))
     base=f"http://127.0.0.1:{listener.getsockname()[1]}"
@@ -78,11 +78,11 @@ async def run():
             prompt=[{"role":"user","content":"Reply with the word hello."}]
             cases=[
                 ("anthropic explicit",anthropic_smoke.MODEL,None,False,"anthropic"),
-                ("gemini explicit",gemini_smoke.MODEL,None,False,"gemini"),
-                ("anthropic chaos",anthropic_smoke.MODEL,"anthropic",False,"gemini"),
-                ("gemini chaos",gemini_smoke.MODEL,"gemini",False,"anthropic"),
-                ("anthropic chaos stream",anthropic_smoke.MODEL,"anthropic",True,"gemini"),
-                ("gemini chaos stream",gemini_smoke.MODEL,"gemini",True,"anthropic"),
+                ("groq explicit",groq_smoke.MODEL,None,False,"groq"),
+                ("anthropic chaos",anthropic_smoke.MODEL,"anthropic",False,"groq"),
+                ("groq chaos",groq_smoke.MODEL,"groq",False,"anthropic"),
+                ("anthropic chaos stream",anthropic_smoke.MODEL,"anthropic",True,"groq"),
+                ("groq chaos stream",groq_smoke.MODEL,"groq",True,"anthropic"),
             ]
             for label,model,failed,stream,expected in cases:
                 models = set()
@@ -145,7 +145,7 @@ async def run():
         except TimeoutError:
             task.cancel()
         listener.close()
-        for provider,limited in (("anthropic",transport.anthropic),("gemini",transport.gemini)):
+        for provider,limited in (("anthropic",transport.anthropic),("groq",transport.groq)):
             inputs=sum(item["prompt_tokens"] for name,item in usage if name==provider)
             outputs=sum(item["completion_tokens"] for name,item in usage if name==provider)
             print(f"{provider}: generation attempts={limited.calls}, counted input={limited.counted_input}, "
